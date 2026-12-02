@@ -4,7 +4,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.os.Bundle
 import android.os.IBinder
+import android.os.Process
 import android.util.Log
 import com.tigercode.evcollector.AppPreferences
 import com.tigercode.evcollector.BuildConfig
@@ -14,6 +16,8 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -29,7 +33,7 @@ object ShizukuMapController {
         private set
 
     enum class Availability { MISSING, STOPPED, OUTDATED, NEEDS_PERMISSION, READY }
-    data class StopResult(val success: Boolean, val message: String)
+    data class ControlResult(val success: Boolean, val message: String)
 
     fun availability(context: Context): Availability = runCatching {
         if (Shizuku.pingBinder()) {
@@ -46,19 +50,25 @@ object ShizukuMapController {
     }.getOrDefault(Availability.STOPPED)
 
     /** Manual/work-rest calls must still refuse to interrupt an active collector. */
-    suspend fun forceStopMap(context: Context, collectionIsActive: () -> Boolean): StopResult =
-        forceStopMapWhenAllowed(context, { !collectionIsActive() }, "本机正在采集或准备采集，请先停止本机采集")
+    suspend fun forceStopMap(context: Context, collectionIsActive: () -> Boolean): ControlResult =
+        controlMapWhenAllowed(context, { !collectionIsActive() }, "本机正在采集或准备采集，请先停止本机采集", "关闭") { it.forceStopMap() }
 
     /** Recovery runs inside an active task, with its own revocable ownership check. */
-    internal suspend fun forceStopMapForRecovery(context: Context, recoveryIsActive: () -> Boolean): StopResult =
-        forceStopMapWhenAllowed(context, recoveryIsActive, "恢复已取消或前台页面已变更，本次关闭已取消")
+    internal suspend fun forceStopMapForRecovery(context: Context, recoveryIsActive: () -> Boolean): ControlResult =
+        controlMapWhenAllowed(context, recoveryIsActive, "恢复已取消或前台页面已变更，本次关闭已取消", "关闭") { it.forceStopMap() }
 
-    private suspend fun forceStopMapWhenAllowed(
+    /** Rest resume may launch only the paired map, while its revocable ownership is still valid. */
+    internal suspend fun launchMapAfterRest(context: Context, reopenIsActive: () -> Boolean): ControlResult =
+        controlMapWhenAllowed(context, reopenIsActive, "轮休恢复已取消或屏幕已锁定，本次启动已取消", "启动") { it.launchMap() }
+
+    private suspend fun controlMapWhenAllowed(
         context: Context,
-        mayStop: () -> Boolean,
+        mayControl: () -> Boolean,
         rejectedMessage: String,
-    ): StopResult = withContext(Dispatchers.Main.immediate) {
-            if (!busy.compareAndSet(false, true)) return@withContext StopResult(false, "正在关闭地图，请稍候")
+        operation: String,
+        execute: (IMapControlService) -> Bundle,
+    ): ControlResult = withContext(Dispatchers.Main.immediate) {
+            if (!busy.compareAndSet(false, true)) return@withContext ControlResult(false, "正在${operation}地图，请稍候")
             val args = Shizuku.UserServiceArgs(ComponentName(context, MapControlUserService::class.java))
                 .daemon(false)
                 .processNameSuffix("map_control")
@@ -66,7 +76,7 @@ object ShizukuMapController {
                 .version(BuildConfig.VERSION_CODE)
             var connection: ServiceConnection? = null
             try {
-                check(mayStop()) { rejectedMessage }
+                check(mayControl()) { rejectedMessage }
                 check(availability(context) == Availability.READY) { "请先启动 Shizuku 并授权采集 App" }
                 val service = withTimeout(12_000L) {
                     suspendCancellableCoroutine<IMapControlService> { continuation ->
@@ -91,19 +101,25 @@ object ShizukuMapController {
                     }
                 }
                 // Collection may have changed while waiting for the privileged service.
-                check(mayStop()) { rejectedMessage }
+                check(mayControl()) { rejectedMessage }
                 check(availability(context) == Availability.READY) { "Shizuku 授权或连接已失效" }
-                val reply = withContext(Dispatchers.IO) { service.forceStopMap() }
-                check(reply.getString("package") == target.packageName) { "关闭目标校验失败" }
-                check(reply.getInt("executing_uid", -1) in listOf(0, 2000)) { "关闭服务身份校验失败" }
-                StopResult(reply.getBoolean("success", false), reply.getString("message") ?: "未返回核验结果")
+                val reply = withContext(Dispatchers.IO) {
+                    currentCoroutineContext().ensureActive()
+                    check(mayControl()) { rejectedMessage }
+                    execute(service)
+                }
+                check(reply.getString("package") == target.packageName) { "${operation}目标校验失败" }
+                check(reply.getInt("executing_uid", -1) in listOf(0, 2000)) { "${operation}服务身份校验失败" }
+                check(reply.getInt("user_id", -1) == Process.myUid() / 100_000) { "地图所属用户校验失败" }
+                ControlResult(reply.getBoolean("success", false), reply.getString("message") ?: "未返回核验结果")
             } catch (error: TimeoutCancellationException) {
-                StopResult(false, "Shizuku 控制服务启动超时，请检查 Shizuku 状态")
+                currentCoroutineContext().ensureActive()
+                ControlResult(false, "Shizuku 控制服务启动超时，请检查 Shizuku 状态")
             } catch (error: CancellationException) {
-                lastMessage = "关闭操作已中断，请重新核实地图状态"
+                lastMessage = "${operation}操作已中断，请重新核实地图状态"
                 throw error
             } catch (error: Exception) {
-                StopResult(false, "关闭失败：${error.message ?: error.javaClass.simpleName}")
+                ControlResult(false, "${operation}失败：${error.message ?: error.javaClass.simpleName}")
             } finally {
                 if (connection != null) {
                     runCatching { Shizuku.unbindUserService(args, connection, true) }

@@ -1,5 +1,7 @@
 package com.tigercode.evcollector.engine
 
+import com.tigercode.evcollector.core.engine.BaiduPriceEntryFinder
+import com.tigercode.evcollector.core.engine.BaiduPriceScrollPolicy
 import com.tigercode.evcollector.core.engine.BaiduPriceSheetWaitPolicy
 import com.tigercode.evcollector.core.engine.DailyTariffCache
 import com.tigercode.evcollector.core.engine.DailyTariffPolicy
@@ -30,6 +32,12 @@ import com.tigercode.evcollector.recovery.BaiduAiRecoveryPausedException
 import com.tigercode.evcollector.recovery.BaiduUiBlockedException
 import com.tigercode.evcollector.recovery.DeepSeekKeyStore
 import com.tigercode.evcollector.recovery.DeepSeekRecoveryClient
+import com.tigercode.evcollector.recovery.AiRecoveryScene
+import com.tigercode.evcollector.recovery.RecoveryAction
+import com.tigercode.evcollector.recovery.RecoveryDecision
+import com.tigercode.evcollector.recovery.RecoveryObservation
+import com.tigercode.evcollector.recovery.RecoveryRecommendation
+import com.tigercode.evcollector.recovery.recoverBaiduPage
 import com.tigercode.evcollector.recovery.RecoveryCause
 import com.tigercode.evcollector.recovery.RecoveryModelResult
 import com.tigercode.evcollector.recovery.RecoveryModelStatus
@@ -329,6 +337,7 @@ class CollectionEngine(
     }
 
     private var lastPromotionImageProbeAt = -5_000L
+    private var dismissedPopupRevision = 0L
 
     /** Clear a supported promotion before any search match or data parsing. */
     private suspend fun collectionSnapshot(
@@ -350,7 +359,7 @@ class CollectionEngine(
                 throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到百度版本更新弹窗，尚未定位关闭按钮，停止操作背景页面")
             }
             if (service.isBaiduPlaceNameSheetVisible(snapshot)) {
-                throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到地点名称菜单，尚未定位安全取消按钮，停止操作背景页面")
+                throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到地点名称菜单，尚未定位安全关闭位置，停止操作背景页面")
             }
             if (BaiduCouponSheetDetector.isVisible(snapshot)) {
                 throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到充电优惠券套餐弹窗，尚未定位关闭按钮，停止点击背景价格入口")
@@ -401,6 +410,7 @@ class CollectionEngine(
                 if (recoveryWatchdogEnabled && BaiduAiRecoveryPolicy.hasNodeDialog(snapshot)) {
                     throw BaiduUiBlockedException(RecoveryCause.POPUP, "关闭已知弹窗后仍有未识别弹窗，停止操作背景页面")
                 }
+                dismissedPopupRevision++
                 AppPreferences.appendLog(context, "百度弹窗已关闭，重新读取页面继续当前站点")
                 return snapshot
             }
@@ -430,75 +440,124 @@ class CollectionEngine(
         if (!running || !canRecover() || ShizukuMapController.isBusy) return false
         val service = ChargingAccessibilityService.current() ?: return false
         val scene = service.readAiRecoveryScene() ?: return false
-        val evidence = BaiduAiRecoveryPolicy.evidence(scene.snapshot, recoveryStage, cause) ?: return false
+        val initialEvidence = BaiduAiRecoveryPolicy.evidence(scene.snapshot, recoveryStage, cause) ?: return false
         val key = withContext(Dispatchers.IO) { DeepSeekKeyStore.read(context) } ?: return false
         checkStop()
         if (!canRecover() || ShizukuMapController.isBusy || !aiRecoveryRate.tryAcquire(SystemClock.elapsedRealtime())) return false
-        AppPreferences.appendLog(context, "DeepSeek 辅助判定: ${evidence.stage}/${evidence.cause}/${evidence.page}，可选关闭节点=${evidence.dialogNodes.count { it.dismiss }}")
-        val telemetry = RecoveryTelemetry(context, evidence)
-        val modelStart = SystemClock.elapsedRealtime()
-        var modelResult = RecoveryModelResult(RecoveryModelStatus.CANCELLED)
-        var modelMs: Long? = null
         var appliedActions = 0
         var actionRejected = false
         var outcome = RecoveryOutcome.NEEDS_REVIEW
-        try {
-            modelResult = withTimeoutOrNull(10_000L) {
-                DeepSeekRecoveryClient.decide(key, evidence, telemetry::requested)
-            } ?: RecoveryModelResult(RecoveryModelStatus.TIMEOUT)
-            modelMs = SystemClock.elapsedRealtime() - modelStart
-            currentCoroutineContext().ensureActive()
+        data class ModelInvocation(
+            val telemetry: RecoveryTelemetry,
+            val result: RecoveryModelResult,
+            val elapsedMs: Long,
+            val appliedBefore: Int,
+        )
+        val invocations = mutableListOf<ModelInvocation>()
+        fun recoveryIsActive(): Boolean = running && !stopRequested && canRecover() &&
+            DeepSeekKeyStore.isConfigured(context) && ChargingAccessibilityService.current() === service
+        fun canOperate(): Boolean = recoveryIsActive() && !ShizukuMapController.isBusy
+        suspend fun awaitRecoveryRead() {
+            delay(500L)
             checkStop()
-            val decision = modelResult.recommendation
-            val firstAction = decision?.decision?.firstAction
-            if (firstAction == null) {
+        }
+        suspend fun recommend(current: AiRecoveryScene, history: List<RecoveryObservation>): RecoveryRecommendation? {
+            currentCoroutineContext().ensureActive()
+            if (!canOperate()) return null
+            val evidence = if (history.isEmpty()) initialEvidence else
+                BaiduAiRecoveryPolicy.evidence(current.snapshot, recoveryStage, cause) ?: return null
+            val number = history.size + 1
+            AppPreferences.appendLog(context,
+                "DeepSeek 第 $number 步分析：${evidence.stage}/${evidence.cause}/${evidence.page}，" +
+                    "结构节点=${evidence.pageStructure.nodes.size}，可用控件=${evidence.clickableNodeIds.size}")
+            val telemetry = RecoveryTelemetry(context, evidence)
+            val started = SystemClock.elapsedRealtime()
+            val appliedBefore = appliedActions
+            var result = RecoveryModelResult(RecoveryModelStatus.CANCELLED)
+            try {
+                result = withTimeoutOrNull(10_000L) {
+                    DeepSeekRecoveryClient.decide(key, evidence, telemetry::requested, history)
+                } ?: RecoveryModelResult(RecoveryModelStatus.TIMEOUT)
+                currentCoroutineContext().ensureActive()
+                checkStop()
+                if (!canOperate()) return null
+                val recommendation = result.recommendation
+                if (recommendation != null) {
+                    val controlLabel = evidence.dialogNodes.firstOrNull { it.nodeId == recommendation.nodeId }?.label
+                        ?: evidence.pageControls.firstOrNull { it.nodeId == recommendation.nodeId }?.label
+                    val actionLabel = controlLabel?.let { "点击「$it」" } ?: recommendation.decision.firstAction?.label ?: "不操作"
+                    AppPreferences.appendLog(context, "DeepSeek 第 $number 步建议：$actionLabel；" +
+                        (recommendation.reason ?: "模型未提供说明"))
+                } else {
+                    AppPreferences.appendLog(context, "DeepSeek 第 $number 步未取得有效建议（${result.status}），使用原恢复流程")
+                }
+                return recommendation
+            } finally {
+                invocations += ModelInvocation(telemetry, result, SystemClock.elapsedRealtime() - started, appliedBefore)
+            }
+        }
+        fun applyRecommendation(expected: AiRecoveryScene, recommendation: RecoveryRecommendation): Boolean {
+            val action = recommendation.decision.firstAction ?: return false
+            return service.applyAiRecoveryAction(expected, action, recommendation.nodeId, ::canOperate).also { applied ->
+                if (applied) {
+                    if (action != RecoveryAction.WAIT) appliedActions++
+                    val message = if (action == RecoveryAction.WAIT) "短暂等待页面加载" else "已提交${action.label}"
+                    AppPreferences.appendLog(context, "DeepSeek 恢复：$message，重新读取百度页面")
+                } else {
+                    actionRejected = true
+                    AppPreferences.appendLog(context, "DeepSeek 恢复：未执行${action.label}，页面或控件校验未通过")
+                }
+            }
+        }
+        try {
+            val recommendation = recommend(scene, emptyList())
+            if (recommendation?.decision?.firstAction == null) {
                 outcome = RecoveryOutcome.NO_ACTION
                 AppPreferences.appendLog(context, "DeepSeek 未返回可执行动作，保留原采集异常处理")
                 return false
             }
-            fun recoveryIsActive(): Boolean = running && !stopRequested && canRecover() &&
-                DeepSeekKeyStore.isConfigured(context) && ChargingAccessibilityService.current() === service
-            fun canOperate(): Boolean = recoveryIsActive() && !ShizukuMapController.isBusy
-            suspend fun awaitRecoveryRead() {
-                delay(500L)
-                checkStop()
-            }
-            emit(CollectionState.PAUSED, "DeepSeek 暂停采集，正在处理异常并确认百度地图首页", 0, stationName)
-            val home = recoverBaiduHome(
+            emit(CollectionState.PAUSED, "DeepSeek 暂停采集，正在分析页面并逐步恢复", 0, stationName)
+            val pageResult = recoverBaiduPage(
                 initial = scene,
-                firstAction = firstAction,
+                firstRecommendation = recommendation,
+                recommendNext = ::recommend,
                 readScene = { if (canOperate()) service.readAiRecoveryScene() else null },
-                applyAction = { expected, action ->
-                    val nodeId = decision.nodeId.takeIf { action == firstAction }
-                    service.applyAiRecoveryAction(expected, action, nodeId, ::canOperate).also { applied ->
-                        if (applied) {
-                            appliedActions++
-                            AppPreferences.appendLog(context, "DeepSeek 恢复：已提交${action.label}，重新确认百度页面")
-                        } else {
-                            actionRejected = true
-                            AppPreferences.appendLog(context, "DeepSeek 恢复：未执行${action.label}，页面或控件校验未通过")
-                        }
-                    }
-                },
-                restartMap = {
-                    restartBaiduForAiRecovery(context, service, ::recoveryIsActive, ::awaitRecoveryRead)
-                },
+                applyRecommendation = ::applyRecommendation,
                 canOperate = ::canOperate,
                 awaitNextRead = ::awaitRecoveryRead,
-                onStep = { step ->
-                    val message = when (step) {
-                        BaiduHomeRecoveryStep.RETRY_RETURN -> "DeepSeek 恢复：首次未确认首页，重新尝试返回首页"
-                        BaiduHomeRecoveryStep.RESTART_MAP -> "DeepSeek 恢复：两次返回未确认首页，尝试通过 Shizuku 重启百度地图"
-                        BaiduHomeRecoveryStep.WAIT_RESTART_HOME -> "DeepSeek 恢复：百度地图已重开，等待并确认首页"
-                    }
-                    AppPreferences.appendLog(context, message)
-                    emit(CollectionState.PAUSED, message, 0, stationName)
+                onObservation = { observation ->
+                    AppPreferences.appendLog(context, "DeepSeek 第 ${observation.step} 步结果：${observation.outcome.label}")
                 },
             )
+            val home = pageResult.home ?: if (pageResult.allowFallback && canOperate()) {
+                AppPreferences.appendLog(context, "DeepSeek 页面分析后仍未确认首页，开始返回首页及重启兜底")
+                recoverBaiduHome(
+                    initial = pageResult.lastScene,
+                    firstAction = RecoveryAction.BACK,
+                    readScene = { if (canOperate()) service.readAiRecoveryScene() else null },
+                    applyAction = { expected, _ ->
+                        applyRecommendation(expected, RecoveryRecommendation(RecoveryDecision.PAUSE_AND_BACK))
+                    },
+                    restartMap = {
+                        restartBaiduForAiRecovery(context, service, ::recoveryIsActive, ::awaitRecoveryRead)
+                    },
+                    canOperate = ::canOperate,
+                    awaitNextRead = ::awaitRecoveryRead,
+                    onStep = { step ->
+                        val message = when (step) {
+                            BaiduHomeRecoveryStep.RETRY_RETURN -> "DeepSeek 恢复：首次未确认首页，重新尝试返回首页"
+                            BaiduHomeRecoveryStep.RESTART_MAP -> "DeepSeek 恢复：两次返回未确认首页，尝试通过 Shizuku 重启百度地图"
+                            BaiduHomeRecoveryStep.WAIT_RESTART_HOME -> "DeepSeek 恢复：百度地图已重开，等待并确认首页"
+                        }
+                        AppPreferences.appendLog(context, message)
+                        emit(CollectionState.PAUSED, message, 0, stationName)
+                    },
+                )
+            } else null
             checkStop()
             if (home == null || !canOperate()) {
                 if (actionRejected && appliedActions == 0) outcome = RecoveryOutcome.REJECTED
-                AppPreferences.appendLog(context, "DeepSeek 恢复：返回重试及重启兜底后仍未确认首页，暂停并保留人工处理入口")
+                AppPreferences.appendLog(context, "DeepSeek 恢复：未确认首页或当前不允许继续恢复，暂停并保留人工处理入口")
                 throw BaiduAiRecoveryPausedException()
             }
             emit(CollectionState.SCANNING_RESULTS, "DeepSeek 恢复：已确认百度地图首页，继续采集当前站点", 0, stationName)
@@ -511,7 +570,10 @@ class CollectionEngine(
             outcome = RecoveryOutcome.CANCELLED
             throw error
         } finally {
-            telemetry.finish(outcome, modelResult, modelMs ?: (SystemClock.elapsedRealtime() - modelStart), appliedActions)
+            for ((index, invocation) in invocations.withIndex()) {
+                val appliedAfter = invocations.getOrNull(index + 1)?.appliedBefore ?: appliedActions
+                invocation.telemetry.finish(outcome, invocation.result, invocation.elapsedMs, appliedAfter - invocation.appliedBefore)
+            }
         }
     }
 
@@ -639,17 +701,15 @@ class CollectionEngine(
             } else {
                 // 6. 从当前详情页位置继续向下找分时电价，检查每次滚动后的页面。
                 emit(CollectionState.OPENING_PRICE, "查找分时电价入口", 0, stationName)
-                val priceLookup = openPriceSheet(service, stationName, detail)
+                val priceLookup = readPriceFromCurrentDetail(service, stationName, detail)
                 detail = priceLookup.detail
-                if (priceLookup.opened) {
-                    val sheet = waitForPriceSheet(service, stationName, priceLookup.sheetAlreadyVisible)
-                    if (sheet != null) {
-                        emit(CollectionState.READING_PRICE, "读取分时电价", 0, stationName)
-                        val periods = BaiduPriceParser.periods(sheet)
-                        if (periods.isNotEmpty()) {
-                            resultPeriods = periods
-                            priceReadAt = System.currentTimeMillis()
-                        }
+                val sheet = priceLookup.sheet
+                if (sheet != null) {
+                    val periods = BaiduPriceParser.periods(sheet)
+                    if (periods.isNotEmpty()) {
+                        emit(CollectionState.READING_PRICE, "已读取分时电价（共${periods.size}个时段）", 0, stationName)
+                        resultPeriods = periods
+                        priceReadAt = System.currentTimeMillis()
                     }
                 }
             }
@@ -2234,16 +2294,27 @@ class CollectionEngine(
         return detail
     }
 
-    private fun visiblePriceEntry(service: ChargingAccessibilityService, snapshot: NodeSnapshot): Rect? {
-        if (BaiduPriceParser.findSheet(snapshot) != null || BaiduCouponSheetDetector.isVisible(snapshot)) return null
-        val safeTop = (service.screenHeightPx() * 0.10f).toInt()
-        val safeBottom = (service.screenHeightPx() * 0.90f).toInt()
-        val screenWidth = service.screenWidthPx()
-        return collectTextNodes(snapshot).firstOrNull { (text, bounds) ->
-            text.contains("查看价格详情") && bounds.top >= safeTop && bounds.bottom <= safeBottom &&
-                bounds.centerX in 8 until (screenWidth - 8)
-        }?.second
-    }
+    private fun visiblePriceEntry(service: ChargingAccessibilityService, snapshot: NodeSnapshot): Rect? =
+        BaiduPriceEntryFinder.find(snapshot, service.screenWidthPx(), service.screenHeightPx())
+
+    internal suspend fun readPriceFromCurrentDetail(
+        service: ChargingAccessibilityService,
+        stationName: String,
+        initialDetail: StationDetail,
+    ): BaiduPriceLookupResult = lookupBaiduPriceWithPopupRecovery(
+        initialDetail = initialDetail,
+        popupRevision = { dismissedPopupRevision },
+        lookup = { previousDetail ->
+            checkStop()
+            val entry = openPriceSheet(service, stationName, previousDetail)
+            val sheet = if (entry.opened) waitForPriceSheet(service, stationName, entry.sheetAlreadyVisible) else null
+            BaiduPriceLookupResult(entry.detail, sheet)
+        },
+        onResume = {
+            checkStop()
+            emit(CollectionState.OPENING_PRICE, "弹窗已关闭但分时电价尚未读到，重新定位价格入口（1/1）", 0, stationName)
+        },
+    )
 
     private data class PriceSheetLookup(
         val detail: StationDetail,
@@ -2257,9 +2328,9 @@ class CollectionEngine(
         initialDetail: StationDetail,
     ): PriceSheetLookup {
         var detail = initialDetail
-        val maxScrolls = MAX_DETAIL_SCROLLS
-        // 检查当前位置，以及每次向下滚动后的页面，包括最后一次滚动后。
-        for (scrollCount in 0..maxScrolls) {
+        val scrollPolicy = BaiduPriceScrollPolicy()
+        // Check the actual page after each attempt, including the final scroll.
+        while (true) {
             checkStop()
             val snapshot = collectionSnapshot(service, forcePromotionImage = true)
                 ?: throw IllegalStateException("读取站点详情失败，无法查找分时电价")
@@ -2280,19 +2351,32 @@ class CollectionEngine(
                 settleUi("打开分时电价弹窗", 1_200L)
                 return PriceSheetLookup(detail, opened = true)
             }
-            if (scrollCount == maxScrolls) break
-            emit(CollectionState.OPENING_PRICE, "向下查找分时电价（${scrollCount + 1}/$maxScrolls）", 0, stationName)
+            val step = scrollPolicy.next(snapshot, service.screenHeightPx(), dismissedPopupRevision)
+            if (step == BaiduPriceScrollPolicy.Step.STOP_NO_PROGRESS) {
+                emit(CollectionState.OPENING_PRICE, "滑动与内容区滚动均未带动页面，结束本次价格入口查找", 0, stationName)
+                break
+            }
+            if (step == BaiduPriceScrollPolicy.Step.STOP_LIMIT) break
+            val message = if (step == BaiduPriceScrollPolicy.Step.CONTENT_SCROLL) {
+                "页面未实际滚动，改用内容区滚动继续找分时电价"
+            } else "向下查找分时电价（${scrollPolicy.scrollAttempts}/${scrollPolicy.maxScrolls}）"
+            emit(CollectionState.OPENING_PRICE, message, 0, stationName)
             checkStop()
-            if (!service.scrollContentSlow()) {
+            val scrolled = if (step == BaiduPriceScrollPolicy.Step.CONTENT_SCROLL) {
+                service.scrollContentForward() || service.scrollContentSlow()
+            } else {
+                service.scrollContentSlow() || service.scrollContentForward()
+            }
+            if (!scrolled) {
                 if (detail.currentPrice.isNotBlank()) break
                 throw IllegalStateException("向下查找分时电价时滑动失败")
             }
             settleUi("详情页滑动后等待内容加载", 1_200L)
         }
         val message = if (detail.currentPrice.isNotBlank()) {
-            "未找到价格详情入口，已读取页面电价 ¥${detail.currentPrice}/度"
+            "未找到价格详情入口，仅保留当前价 ¥${detail.currentPrice}/度，本次未读到分时电价"
         } else {
-            "向下查找分时电价结束，未找到可点击入口（最多${MAX_DETAIL_SCROLLS}次）"
+            "向下查找分时电价结束，未找到可点击入口（最多${scrollPolicy.maxScrolls}次）"
         }
         emit(CollectionState.READING_PRICE, message, 0, stationName)
         return PriceSheetLookup(detail, opened = false)

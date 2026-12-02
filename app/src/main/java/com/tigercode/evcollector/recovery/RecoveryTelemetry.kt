@@ -38,7 +38,7 @@ internal class RecoveryTelemetry(context: Context, evidence: RecoveryEvidence) {
         send(request.copy(
             outcome = outcome.name,
             modelStatus = result.status.name,
-            action = result.recommendation?.decision?.name,
+            action = result.recommendation?.decision?.telemetryAction,
             modelMs = modelMs.coerceIn(0, 120_000),
             httpStatus = result.httpStatus,
             appliedActions = appliedActions,

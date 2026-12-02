@@ -28,6 +28,9 @@ import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -210,14 +213,15 @@ class ChargingAccessibilityService : AccessibilityService() {
                 !canOperate()) return@withAiRecoveryRoot false
             when (action) {
                 RecoveryAction.BACK -> performGlobalAction(GLOBAL_ACTION_BACK)
+                RecoveryAction.WAIT -> true
                 RecoveryAction.CLOSE_OVERLAY -> BaiduAiRecoveryPolicy.closeTarget(snapshot)
-                    ?.let { target -> clickAiCloseNode(root, expected, target, canOperate) } ?: false
+                    ?.let { target -> clickAiRecoveryNode(root, expected, target, canOperate) } ?: false
                 RecoveryAction.CLICK_NODE -> BaiduAiRecoveryPolicy.clickNodeTarget(expected, fresh, nodeId)
-                    ?.let { target -> clickAiCloseNode(root, expected, target, canOperate) } ?: false
+                    ?.let { target -> clickAiRecoveryNode(root, expected, target, canOperate) } ?: false
             }
         } ?: false
 
-    private fun clickAiCloseNode(
+    private fun clickAiRecoveryNode(
         root: AccessibilityNodeInfo,
         expected: AiRecoveryScene,
         target: NodeSnapshot,
@@ -316,7 +320,15 @@ class ChargingAccessibilityService : AccessibilityService() {
     internal fun isBaiduPlaceNameSheetVisible(snapshot: NodeSnapshot): Boolean =
         BaiduPlaceNameSheetDetector.isVisible(snapshot, screenWidthPx(), screenHeightPx())
 
-    /** Only click the exact Cancel child of the freshly revalidated place-name sheet. */
+    private fun clickBaiduPlaceNameOutside(): Boolean {
+        val current = freshSnapshot() ?: return false
+        val bounds = BaiduPlaceNameSheetDetector.outsideDismissBounds(current, screenWidthPx(), screenHeightPx())
+            ?: return false
+        Log.i("BaiduPopupClose", "地点名称菜单：点击上方空白处关闭 bounds=$bounds")
+        return clickAt(bounds.centerX, bounds.centerY)
+    }
+
+    /** Fallback for a recognised sheet without a safe backdrop point. */
     private fun clickBaiduPlaceNameCancel(): Boolean {
         val root = amapRoot() ?: return false
         try {
@@ -382,13 +394,14 @@ class ChargingAccessibilityService : AccessibilityService() {
                 throw IllegalStateException("百度版本更新弹窗仍在，但关闭按钮不可用")
             }
             if (isBaiduPlaceNameSheetVisible(current)) {
-                throw IllegalStateException("地点名称菜单仍在，但取消按钮不可用，停止操作背景页面")
+                throw IllegalStateException("地点名称菜单仍在，但安全关闭位置不可用，停止操作背景页面")
             }
             if (target.visual) throw IllegalStateException("暂时无法重新定位百度广告关闭按钮")
             return current
         }
         Log.i("BaiduPopupClose", "关闭目标=${liveTarget.evidence} bounds=${liveTarget.bounds}")
         val clicked = when (liveTarget.action) {
+            BaiduPromotionDetector.CloseAction.DISMISS_PLACE_NAME_OUTSIDE -> clickBaiduPlaceNameOutside()
             BaiduPromotionDetector.CloseAction.CANCEL_PLACE_NAME -> clickBaiduPlaceNameCancel()
             BaiduPromotionDetector.CloseAction.TAP_BOUNDS, BaiduPromotionDetector.CloseAction.CLOSE_IMAGE_CARD -> liveTarget.bounds.isValid &&
                 clickAt(liveTarget.bounds.centerX, liveTarget.bounds.centerY)
@@ -1272,6 +1285,27 @@ class ChargingAccessibilityService : AccessibilityService() {
         return launchApp(AMAP_PACKAGE, label)
     }
 
+    internal fun isScreenReadyForRestResume(): Boolean =
+        getSystemService(PowerManager::class.java)?.isInteractive == true &&
+            getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false
+
+    /** Require a fresh, unobscured map window; an accepted start intent is insufficient. */
+    internal fun isBaiduForegroundAfterRest(): Boolean = withAiRecoveryRoot { true } == true
+
+    internal fun launchBaiduAfterRest(canResume: () -> Boolean): Boolean =
+        launchApp(AMAP_PACKAGE, "百度地图") { canResume() && isScreenReadyForRestResume() }
+
+    internal suspend fun awaitBaiduForegroundAfterRest(canResume: () -> Boolean): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + 8_000L
+        while (SystemClock.elapsedRealtime() < deadline) {
+            currentCoroutineContext().ensureActive()
+            if (!canResume() || !isScreenReadyForRestResume()) return false
+            if (isBaiduForegroundAfterRest()) return true
+            delay(200L)
+        }
+        return false
+    }
+
     /** Leave safe mode before launching a new map activity stack. */
     fun leaveBaiduForRecovery(): Boolean {
         val left = performGlobalAction(GLOBAL_ACTION_HOME)
@@ -1307,7 +1341,8 @@ class ChargingAccessibilityService : AccessibilityService() {
         return launchApp(packageName, label)
     }
 
-    private fun launchApp(targetPackage: String, label: String): Boolean {
+    private fun launchApp(targetPackage: String, label: String, canOperate: () -> Boolean = { true }): Boolean {
+        if (!canOperate()) return false
         val launchIntent = packageManager.getLaunchIntentForPackage(targetPackage)
         if (launchIntent != null) {
             try {
@@ -1318,27 +1353,29 @@ class ChargingAccessibilityService : AccessibilityService() {
                             Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                     )
                 )
-                if (waitForForegroundPackage(targetPackage, 1_200L)) return true
+                if (waitForForegroundPackage(targetPackage, 1_200L, canOperate)) return true
             } catch (_: Exception) {
                 // Android 15 may reject a background activity launch; use recents instead.
             }
         }
-        return launchAppFromRecents(targetPackage, label)
+        return canOperate() && launchAppFromRecents(targetPackage, label, canOperate)
     }
 
-    private fun launchAppFromRecents(targetPackage: String, label: String): Boolean {
+    private fun launchAppFromRecents(targetPackage: String, label: String, canOperate: () -> Boolean): Boolean {
+        if (!canOperate()) return false
         if (!performGlobalAction(GLOBAL_ACTION_RECENTS)) return false
         val deadline = SystemClock.uptimeMillis() + 3_000L
         while (SystemClock.uptimeMillis() < deadline) {
+            if (!canOperate()) return false
             val root = rootInActiveWindow
             if (root != null) {
                 val clicked = clickRecentAppNode(root, targetPackage, label)
                 root.recycle()
-                if (clicked && waitForForegroundPackage(targetPackage, 2_000L)) return true
+                if (clicked && waitForForegroundPackage(targetPackage, 2_000L, canOperate)) return true
             }
             SystemClock.sleep(180L)
         }
-        performGlobalAction(GLOBAL_ACTION_BACK)
+        if (canOperate()) performGlobalAction(GLOBAL_ACTION_BACK)
         return false
     }
 
@@ -1379,9 +1416,10 @@ class ChargingAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun waitForForegroundPackage(targetPackage: String, timeoutMs: Long): Boolean {
+    private fun waitForForegroundPackage(targetPackage: String, timeoutMs: Long, canOperate: () -> Boolean = { true }): Boolean {
         val deadline = SystemClock.uptimeMillis() + timeoutMs
         while (SystemClock.uptimeMillis() < deadline) {
+            if (!canOperate()) return false
             val root = rootInActiveWindow
             val packageName = root?.packageName?.toString()
             root?.recycle()
@@ -1402,32 +1440,34 @@ class ChargingAccessibilityService : AccessibilityService() {
      */
     fun scrollContentForward(): Boolean {
         val root = amapRoot() ?: return false
+        var best: AccessibilityNodeInfo? = null
         try {
-            val screenHeight = resources.displayMetrics.heightPixels
-            var best: AccessibilityNodeInfo? = null
+            val screenHeight = screenHeightPx()
+            val screenWidth = screenWidthPx()
             var bestHeight = 0
             fun walk(node: AccessibilityNodeInfo) {
                 val bounds = android.graphics.Rect()
                 node.getBoundsInScreen(bounds)
-                if (node.isScrollable && node.isVisibleToUser && bounds.height() > bestHeight) {
-                    bestHeight = bounds.height()
-                    best = node
+                val visibleHeight = (minOf(bounds.bottom, screenHeight) - maxOf(bounds.top, 0)).coerceAtLeast(0)
+                if (node.isScrollable && node.isVisibleToUser && bounds.width() >= screenWidth * 0.4f &&
+                    visibleHeight > bestHeight) {
+                    bestHeight = visibleHeight
+                    // Children are recycled during traversal; retain our own handle until the action completes.
+                    best?.recycle()
+                    best = AccessibilityNodeInfo.obtain(node)
                 }
                 for (index in 0 until node.childCount) {
                     node.getChild(index)?.let { child ->
-                        walk(child)
-                        child.recycle()
+                        try { walk(child) } finally { child.recycle() }
                     }
                 }
             }
             walk(root)
             val target = best ?: return false
-            return if (bestHeight > screenHeight * 0.25f) {
+            return bestHeight > screenHeight * 0.25f &&
                 target.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-            } else {
-                false
-            }
         } finally {
+            best?.recycle()
             root.recycle()
         }
     }

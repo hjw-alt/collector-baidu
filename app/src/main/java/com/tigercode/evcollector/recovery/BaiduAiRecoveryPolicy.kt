@@ -12,14 +12,21 @@ internal enum class RecoveryStage(val timeoutMs: Long) {
 
 internal enum class RecoveryCause { POPUP, UNEXPECTED_PAGE, STAGE_TIMEOUT }
 internal enum class RecoveryAction(val label: String) {
-    CLOSE_OVERLAY("关闭弹窗"), CLICK_NODE("点击弹窗节点"), BACK("返回上一页"),
+    CLOSE_OVERLAY("关闭弹窗"), CLICK_NODE("点击恢复控件"), BACK("返回上一页"), WAIT("短暂等待页面加载"),
 }
 internal enum class RecoveryDecision(val firstAction: RecoveryAction?) {
     PAUSE_AND_BACK(RecoveryAction.BACK), PAUSE_AND_CLOSE_OVERLAY(RecoveryAction.CLOSE_OVERLAY),
-    CLICK_NODE(RecoveryAction.CLICK_NODE), NONE(null),
+    CLICK_NODE(RecoveryAction.CLICK_NODE), WAIT(RecoveryAction.WAIT), NONE(null);
+
+    // Older monitor servers accept only the original action names; WAIT stays in the device log.
+    val telemetryAction: String? get() = if (this == WAIT) null else name
 }
 
-internal data class RecoveryRecommendation(val decision: RecoveryDecision, val nodeId: String? = null)
+internal data class RecoveryRecommendation(
+    val decision: RecoveryDecision,
+    val nodeId: String? = null,
+    val reason: String? = null,
+)
 internal data class AiRecoveryScene(val windowId: Int, val snapshot: NodeSnapshot)
 
 internal class BaiduAiRecoveryPausedException(
@@ -48,7 +55,12 @@ internal data class RecoveryEvidence(
     val signals: Set<String>,
     val allowedActions: Set<RecoveryDecision>,
     val dialogNodes: List<DialogNodeHint>,
-)
+    val pageStructure: RecoveryPageStructure,
+    val pageControls: List<RecoveryPageControl>,
+) {
+    val clickableNodeIds: Set<String> get() = dialogNodes.filter { it.dismiss }.map { it.nodeId }.toSet() +
+        pageControls.map { it.nodeId }
+}
 
 internal object BaiduAiRecoveryPolicy {
     private val whitespace = Regex("\\s+")
@@ -69,13 +81,14 @@ internal object BaiduAiRecoveryPolicy {
         if (isProtected(root, labels, joined)) return null
 
         val page = PageAssessor.assess(root).kind
-        val dialogNodes = BaiduDialogNodes.controls(root).map { it.hint }
+        val dialogControls = BaiduDialogNodes.controls(root)
+        val dialogNodes = dialogControls.map { it.hint }
         val signals = buildSet {
             if (dialogNodes.isNotEmpty()) add("DIALOG_NODES")
             if (labels.any { it in promoLabels } || "广告剩余" in joined || "开屏广告" in joined ||
                 "领券优惠" in joined || "充电券包" in joined) add("PROMOTION")
             if ("正在加载" in joined || "正在检索" in joined || "加载中" in joined) add("LOADING")
-            if ("网络异常" in joined || "加载失败" in joined || "请求失败" in joined) add("LOAD_ERROR")
+            if (listOf("网络异常", "加载失败", "请求失败", "网络连接失败", "网络错误", "网络不给力").any { it in joined }) add("LOAD_ERROR")
             if ("版本更新" in joined || "立即更新" in joined) add("UPDATE_POPUP")
             if ("地点名称" in joined && "取消" in labels) add("PLACE_NAME_POPUP")
             if ("没有找到相关结果" in joined || "暂无结果" in joined || "换个搜索词" in joined) add("EMPTY_RESULTS")
@@ -83,15 +96,20 @@ internal object BaiduAiRecoveryPolicy {
         // An empty result page alone is not an error or a recovery opportunity.
         if ("EMPTY_RESULTS" in signals && cause != RecoveryCause.POPUP && "PROMOTION" !in signals && page != PageKind.POPUP &&
             dialogNodes.isEmpty()) return null
+        val blocked = cause == RecoveryCause.POPUP || page == PageKind.POPUP ||
+            "PROMOTION" in signals || hasBlockingOverlay(root)
+        val pageControls = if (!blocked) BaiduRecoveryPage.controls(root, "LOAD_ERROR" in signals) else emptyList()
+        val structure = BaiduRecoveryPage.structure(root, dialogControls, pageControls)
         val actions = buildSet {
             add(RecoveryDecision.NONE)
             add(RecoveryDecision.PAUSE_AND_BACK)
-            if (dialogNodes.any { it.dismiss }) add(RecoveryDecision.CLICK_NODE)
+            if (dialogNodes.any { it.dismiss } || pageControls.isNotEmpty()) add(RecoveryDecision.CLICK_NODE)
+            if ("LOADING" in signals && !blocked) add(RecoveryDecision.WAIT)
             if (dialogNodes.isEmpty() &&
                 (cause == RecoveryCause.POPUP || page == PageKind.POPUP || "PROMOTION" in signals || "UPDATE_POPUP" in signals) &&
                 closeTarget(root) != null) add(RecoveryDecision.PAUSE_AND_CLOSE_OVERLAY)
         }
-        return RecoveryEvidence(stage, cause, page, signals, actions, dialogNodes)
+        return RecoveryEvidence(stage, cause, page, signals, actions, dialogNodes, structure, pageControls.map { it.hint })
     }
 
     fun hasNodeDialog(root: NodeSnapshot): Boolean = BaiduDialogNodes.controls(root).isNotEmpty()
@@ -99,6 +117,10 @@ internal object BaiduAiRecoveryPolicy {
     fun clickNodeTarget(expected: AiRecoveryScene, fresh: AiRecoveryScene, nodeId: String?): NodeSnapshot? {
         if (nodeId == null || expected != fresh || isProtected(fresh.snapshot)) return null
         return BaiduDialogNodes.controls(fresh.snapshot).singleOrNull { it.hint.nodeId == nodeId && it.hint.dismiss }?.node
+            ?: evidence(fresh.snapshot, RecoveryStage.OPEN_MAP, RecoveryCause.UNEXPECTED_PAGE)
+                ?.takeIf { nodeId in it.clickableNodeIds }
+                ?.let { BaiduRecoveryPage.controls(fresh.snapshot, "LOAD_ERROR" in it.signals) }
+                ?.singleOrNull { it.hint.nodeId == nodeId }?.node
     }
 
     fun isProtected(root: NodeSnapshot): Boolean {

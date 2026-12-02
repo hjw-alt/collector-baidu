@@ -61,7 +61,7 @@ class BaiduAiRecoveryTest {
         for (content in listOf(
             "", "not JSON", """{"action":"PAUSE_AND_CLOSE_OVERLAY"}""", """{"action":"REOPEN"}""", """{"action":"BACK"}""",
             """{"action":"TAP","x":5,"y":10}""", """{"action":"PAUSE_AND_BACK","action":"NONE"}""",
-            """{"action":"PAUSE_AND_BACK","reason":"extra"}""", """{"action":1}""", """{action:"PAUSE_AND_BACK"}""",
+            """{"action":"PAUSE_AND_BACK","unexpected":"extra"}""", """{"action":1}""", """{action:"PAUSE_AND_BACK"}""",
             """{"action":"PAUSE_AND_BACK"}{"action":"NONE"}""",
         )) assertNull(content, DeepSeekRecoveryClient.parse(reply(content), allowed))
         assertNull(DeepSeekRecoveryClient.parse(reply("""{"action":"PAUSE_AND_BACK"}""", "length"), allowed))

@@ -59,6 +59,25 @@ internal object BaiduPlaceNameSheetDetector {
     fun isVisible(snapshot: NodeSnapshot, width: Int, height: Int): Boolean =
         panels(snapshot, width, height).isNotEmpty()
 
+    /** Dismiss the recognised sheet through its dimmed backdrop, independent of Cancel's bounds. */
+    fun outsideDismissBounds(snapshot: NodeSnapshot, width: Int, height: Int): Rect? {
+        val panel = panels(snapshot, width, height).singleOrNull() ?: return null
+        if (panel.children.count { hasLabel(it, CANCEL) } > 1 ||
+            !panel.children[1].enabled || !panel.children[1].clickable) return null
+        val radius = maxOf(12, width / 40)
+        val centerX = width / 2
+        val centerY = panel.bounds.top - maxOf(radius * 3, width / 12)
+        val bounds = Rect(centerX - radius, centerY - radius, centerX + radius, centerY + radius)
+        // Keep jitter well away from the sheet, system bars and display edges.
+        // The service revalidates this exact menu immediately before tapping.
+        return bounds.takeIf {
+            it.isValid && it.left >= maxOf(0, snapshot.bounds.left) &&
+                it.right <= minOf(width, snapshot.bounds.right) &&
+                it.top >= maxOf(snapshot.bounds.top, height / 10) &&
+                it.bottom <= minOf(height, panel.bounds.top - radius)
+        }
+    }
+
     fun cancelableSheet(snapshot: NodeSnapshot, width: Int, height: Int): CancelableSheet? {
         val viewportWidth = maxOf(width, snapshot.bounds.right)
         val viewportHeight = maxOf(height, snapshot.bounds.bottom)

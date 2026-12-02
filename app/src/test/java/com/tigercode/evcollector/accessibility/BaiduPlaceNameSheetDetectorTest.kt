@@ -28,20 +28,31 @@ class BaiduPlaceNameSheetDetectorTest {
     private fun map(node: NodeSnapshot, transform: (NodeSnapshot) -> NodeSnapshot): NodeSnapshot =
         transform(node.copy(children = node.children.map { map(it, transform) }))
 
-    @Test fun capturedMenuWithZeroBoundsCancelMustBeHandled() {
-        val target = BaiduPromotionDetector.fromNodes(fixture(), 1080, 2280)
-        assertNotNull("The captured place-name menu must expose a safe cancel action", target)
+    private fun assertBackdropTarget(page: NodeSnapshot, width: Int = 1080, height: Int = 2280) {
+        val target = BaiduPromotionDetector.fromNodes(page, width, height)
+        assertNotNull("The recognised menu must be dismissible through the backdrop", target)
         assertFalse(target!!.visual)
-        assertEquals(Rect(), target.bounds)
-        assertEquals(BaiduPromotionDetector.CloseAction.CANCEL_PLACE_NAME, target.action)
-        assertTrue(BaiduPlaceNameSheetDetector.isVisible(fixture(), 1080, 2068))
+        assertEquals(BaiduPromotionDetector.CloseAction.DISMISS_PLACE_NAME_OUTSIDE, target.action)
+        assertTrue(target.bounds.isValid)
+        assertTrue(target.bounds.left >= 0 && target.bounds.right <= width)
+        assertTrue(target.bounds.top >= 0 && target.bounds.bottom <= height)
+        fun findPanel(node: NodeSnapshot): NodeSnapshot? =
+            if (node.children.getOrNull(1)?.text == "复制地点名称") node
+            else node.children.firstNotNullOfOrNull(::findPanel)
+        val panel = checkNotNull(findPanel(page))
+        assertTrue("Tap must stay above the menu, title and copy action", target.bounds.bottom < panel.bounds.top)
     }
 
-    @Test fun validCancelBoundsStillUseSemanticCancel() {
+    @Test fun capturedMenuWithZeroBoundsCancelUsesBackdrop() {
+        val page = fixture()
+        assertBackdropTarget(page)
+        assertEquals(Rect(), BaiduPlaceNameSheetDetector.cancelableSheet(page, 1080, 2280)?.cancel?.bounds)
+        assertTrue(BaiduPlaceNameSheetDetector.isVisible(page, 1080, 2068))
+    }
+
+    @Test fun validCancelStillPrefersBackdrop() {
         val page = map(fixture()) { if (it.text == "取消") it.copy(bounds = Rect(0, 2140, 1080, 2280)) else it }
-        val target = BaiduPromotionDetector.fromNodes(page, 1080, 2280)
-        assertEquals(Rect(0, 2140, 1080, 2280), target?.bounds)
-        assertEquals(BaiduPromotionDetector.CloseAction.CANCEL_PLACE_NAME, target?.action)
+        assertBackdropTarget(page)
     }
 
     @Test fun ordinaryCancelAndCopyLabelsDoNotQualifyWithoutDetailContext() {
@@ -59,18 +70,19 @@ class BaiduPlaceNameSheetDetectorTest {
         assertNull(BaiduPromotionDetector.fromNodes(page, 1080, 2280))
     }
 
-    @Test fun missingCancelRemainsBlockingWithoutClickingCopyOrTitle() {
+    @Test fun missingCancelCanStillDismissThroughBackdrop() {
         val page = map(fixture()) { n -> n.copy(children = n.children.filterNot { it.text == "取消" }) }
         assertTrue(BaiduPlaceNameSheetDetector.isVisible(page, 1080, 2280))
-        assertNull(BaiduPromotionDetector.fromNodes(page, 1080, 2280))
+        assertNull(BaiduPlaceNameSheetDetector.cancelableSheet(page, 1080, 2280))
+        assertBackdropTarget(page)
     }
 
-    @Test fun disabledOrNonClickableCancelRemainsBlocking() {
+    @Test fun disabledOrNonClickableCancelDoesNotBlockBackdropDismissal() {
         for (cancel in listOf(NodeSnapshot(text = "取消", enabled = false, clickable = true, className = "android.view.View"),
             NodeSnapshot(text = "取消", clickable = false, className = "android.view.View"))) {
             val page = map(fixture()) { if (it.text == "取消") cancel else it }
-            assertTrue(BaiduPlaceNameSheetDetector.isVisible(page, 1080, 2280))
-            assertNull(BaiduPromotionDetector.fromNodes(page, 1080, 2280))
+            assertNull(BaiduPlaceNameSheetDetector.cancelableSheet(page, 1080, 2280))
+            assertBackdropTarget(page)
         }
     }
 
@@ -87,15 +99,15 @@ class BaiduPlaceNameSheetDetectorTest {
         }
     }
 
-    @Test fun invalidNonEmptyCancelRectangleCannotBecomeGestureOrSemanticTarget() {
+    @Test fun invalidCancelCoordinatesAreNeverUsedForBackdropTap() {
         val page = map(fixture()) { if (it.text == "取消") it.copy(bounds = Rect(1200, 2140, 1600, 2280)) else it }
-        assertTrue(BaiduPlaceNameSheetDetector.isVisible(page, 1080, 2280))
-        assertNull(BaiduPromotionDetector.fromNodes(page, 1080, 2280))
+        assertNull(BaiduPlaceNameSheetDetector.cancelableSheet(page, 1080, 2280))
+        assertBackdropTarget(page)
     }
 
-    @Test fun backgroundCancelDoesNotOverrideExactMenuCancel() {
+    @Test fun backgroundCancelDoesNotOverrideTheMenuBackdrop() {
         val page = fixture().let { it.copy(children = it.children + NodeSnapshot(text = "取消", clickable = true, bounds = Rect(20, 300, 200, 400))) }
-        assertEquals(BaiduPromotionDetector.CloseAction.CANCEL_PLACE_NAME, BaiduPromotionDetector.fromNodes(page, 1080, 2280)?.action)
+        assertBackdropTarget(page)
     }
 
     @Test fun dismissedSheetDoesNotTriggerAgain() {
@@ -105,13 +117,10 @@ class BaiduPlaceNameSheetDetectorTest {
     }
 
     @Test fun appSnapshotUsesFullWindowAndAllowsWebViewRounding() {
-        // This MIUI reports display metrics 1080x2068 for a 1080x2280 window,
-        // and WebView children extend three pixels beyond its right/bottom edges.
+        // MIUI reports 1080x2068 metrics for a 1080x2280 window; WebView rounds by three pixels.
         val page = fixture("/baidu-place-name-sheet-app.xml")
-        val target = BaiduPromotionDetector.fromNodes(page, 1080, 2068)
-        assertNotNull("The collector's own full-window snapshot must be supported", target)
-        assertEquals(Rect(0, 2142, 1083, 2283), target?.bounds)
-        assertEquals(BaiduPromotionDetector.CloseAction.CANCEL_PLACE_NAME, target?.action)
+        assertBackdropTarget(page, 1080, 2068)
+        assertEquals(Rect(0, 2142, 1083, 2283), BaiduPlaceNameSheetDetector.cancelableSheet(page, 1080, 2068)?.cancel?.bounds)
     }
 
     @Test fun majorOutOfWindowBoundsAreNotARoundingDifference() {
@@ -120,5 +129,18 @@ class BaiduPlaceNameSheetDetectorTest {
                 it.copy(bounds = Rect(0, 1872, 1300, 2500)) else it
         }
         assertNull(BaiduPromotionDetector.fromNodes(page, 1080, 2068))
+    }
+
+    @Test fun backdropScalesWithTheCapturedScreen() {
+        val page = map(fixture()) { n ->
+            val b = n.bounds
+            n.copy(bounds = Rect(b.left / 2, b.top / 2, b.right / 2, b.bottom / 2))
+        }
+        assertBackdropTarget(page, 540, 1034)
+    }
+
+    @Test fun disabledCopyRowIsNotEvidenceForATappableBackdrop() {
+        val page = map(fixture()) { if (it.text == "复制地点名称") it.copy(enabled = false) else it }
+        assertNull(BaiduPlaceNameSheetDetector.outsideDismissBounds(page, 1080, 2280))
     }
 }

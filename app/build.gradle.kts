@@ -12,8 +12,8 @@ android {
         applicationId = "com.tigercode.bdcollector"
         minSdk = 26
         targetSdk = 35
-        versionCode = 76
-        versionName = "0.1.75"
+        versionCode = 80
+        versionName = "0.1.79"
     }
 
     buildTypes {

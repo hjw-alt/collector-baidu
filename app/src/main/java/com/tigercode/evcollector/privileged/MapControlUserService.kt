@@ -1,5 +1,6 @@
 package com.tigercode.evcollector.privileged
 
+import android.content.Intent
 import android.os.Binder
 import android.os.Bundle
 import android.os.Process
@@ -50,6 +51,41 @@ class MapControlUserService : IMapControlService.Stub() {
             result.putBoolean("success", false)
             result.putString("message", "关闭失败：${error.message ?: error.javaClass.simpleName}")
             Log.w(TAG, "Stop failed for ${target.packageName}", error)
+        }
+        return result
+    }
+
+    /** Request a launcher activity only; the caller must separately confirm the actual foreground. */
+    @Synchronized
+    override fun launchMap(): Bundle {
+        val target = MapProcessPolicy.targetFor(BuildConfig.APPLICATION_ID)
+        val executingUid = Process.myUid()
+        val callerUid = Binder.getCallingUid()
+        val userId = callerUid / 100_000
+        val result = Bundle().apply {
+            putString("package", target.packageName)
+            putInt("executing_uid", executingUid)
+            putInt("user_id", userId)
+        }
+        try {
+            check(executingUid == 2000 || executingUid == 0) { "Shizuku 未提供 shell/root 身份" }
+            Log.i(TAG, "START_REQUEST package=${target.packageName} user=$userId uid=$executingUid caller=$callerUid")
+            val flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            val output = command(
+                "启动地图", 10_000, "/system/bin/am", "start", "--user", userId.toString(),
+                "-a", Intent.ACTION_MAIN, "-c", Intent.CATEGORY_LAUNCHER,
+                "-p", target.packageName, "-f", flags.toString(),
+            )
+            // Activity Manager can print an error even when its command exits with code zero.
+            check(!output.contains("Error:", ignoreCase = true) && !output.contains("Exception", ignoreCase = true)) {
+                "系统未接受地图启动请求：${output.trim().take(160)}"
+            }
+            result.putBoolean("success", true)
+            result.putString("message", "已通过 Shizuku 请求启动${target.displayName}，等待前台核验")
+        } catch (error: Exception) {
+            result.putBoolean("success", false)
+            result.putString("message", "启动失败：${error.message ?: error.javaClass.simpleName}")
+            Log.w(TAG, "Start failed for ${target.packageName}", error)
         }
         return result
     }

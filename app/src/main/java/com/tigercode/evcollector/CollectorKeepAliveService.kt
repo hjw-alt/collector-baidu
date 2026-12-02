@@ -17,6 +17,7 @@ import com.tigercode.evcollector.core.engine.BaiduWorkRestPolicy
 import com.tigercode.evcollector.core.engine.BaiduWorkRestState
 import com.tigercode.evcollector.network.TaskLeaseReleaseClient
 import com.tigercode.evcollector.privileged.ShizukuMapController
+import com.tigercode.evcollector.recovery.BaiduRestReopener
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.coroutineScope
@@ -281,9 +282,8 @@ class CollectorKeepAliveService : Service() {
                         continue
                     }
                     if (!collectionEnabled()) break
-                    val opened = try {
-                        !ShizukuMapController.isBusy &&
-                            ChargingAccessibilityService.current()?.launchAmap() == true
+                    val reopened = try {
+                        reopenBaiduAfterRest()
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Exception) {
@@ -293,24 +293,43 @@ class CollectorKeepAliveService : Service() {
                         continue
                     }
                     if (!collectionEnabled()) break
-                    if (!opened) {
-                        val reason = when {
-                            ShizukuMapController.isBusy -> "正在等待Shizuku操作结束"
-                            ChargingAccessibilityService.current() == null -> "无障碍服务未连接"
-                            else -> "启动百度地图未成功"
-                        }
-                        restWaitStatus("自动恢复：等待重新打开百度地图", reason)
+                    if (!reopened.opened) {
+                        restWaitStatus("自动恢复：等待重新打开百度地图", reopened.message)
                         delay(5_000L)
                         continue
                     }
                     saveCycle(BaiduWorkRestPolicy.collecting(SystemClock.elapsedRealtime(), bootCount))
                     reopenAttempts = 0
                     lastRestWaitLog = ""
-                    AppPreferences.appendLog(this, "5分钟休息结束，百度地图已打开，开始下一段2小时采集")
+                    AppPreferences.appendLog(this, "5分钟休息结束，${reopened.message}，开始下一段2小时采集")
                     restStatus("休息结束，继续百度采集")
                 }
             }
         }
+    }
+
+    private suspend fun reopenBaiduAfterRest(): BaiduRestReopener.Result {
+        if (ShizukuMapController.isBusy) return BaiduRestReopener.Result(false, "正在等待 Shizuku 操作结束")
+        val accessibility = ChargingAccessibilityService.current()
+            ?: return BaiduRestReopener.Result(false, "无障碍服务未连接")
+        val owner = currentCoroutineContext()
+        fun canResume(): Boolean = owner.isActive && collectionEnabled() && engine?.isRunning() != true &&
+            AppPreferences.baiduWorkRestState(this)?.phase == BaiduRestPhase.REOPENING &&
+            ChargingAccessibilityService.current() === accessibility
+        return BaiduRestReopener.reopen(
+            canResume = ::canResume,
+            screenReady = accessibility::isScreenReadyForRestResume,
+            mapInForeground = accessibility::isBaiduForegroundAfterRest,
+            launchNormally = { accessibility.launchBaiduAfterRest(::canResume) },
+            launchWithShizuku = {
+                AppPreferences.appendLog(this, "自动恢复：普通启动未确认百度地图前台，改用 Shizuku 启动")
+                val result = ShizukuMapController.launchMapAfterRest(this) {
+                    canResume() && accessibility.isScreenReadyForRestResume()
+                }
+                BaiduRestReopener.StartResult(result.success, result.message)
+            },
+            awaitMapForeground = { accessibility.awaitBaiduForegroundAfterRest(::canResume) },
+        )
     }
 
     private suspend fun runCollectionLoop(repository: CollectorRepository, engine: CollectionEngine) {

@@ -159,6 +159,11 @@ class MainActivity : AppCompatActivity() {
         refreshUi()
     }
 
+    override fun onResume() {
+        super.onResume()
+        refreshUi()
+    }
+
     override fun onDestroy() {
         com.tigercode.evcollector.network.DeviceCommandClient.detachActivity(this)
         refreshHandler.removeCallbacks(refreshRunnable)
@@ -703,6 +708,13 @@ class MainActivity : AppCompatActivity() {
         val accessibilityConnected = ChargingAccessibilityService.isConnected()
         val accessibilityEnabled = ChargingAccessibilityService.isEnabled(this)
         val scanning = AppPreferences.isScanning(this)
+        // The collector stays visible during the five-minute rest, even though the engine is stopped.
+        // A CPU wake lock alone cannot prevent the screen timeout from blocking the next launch.
+        if (scanning || engine.isRunning()) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         binding.slowDeviceSwitch.isEnabled = !scanning && !engine.isRunning()
         binding.startHenanCollectButton.isEnabled = !scanning
         binding.startMonitorCollectButton.isEnabled = !scanning

@@ -12,7 +12,7 @@ import kotlin.math.sin
 
 /** Only recognised Baidu dialogs, detail sheets and coupon promotions qualify. */
 internal object BaiduPromotionDetector {
-    enum class CloseAction { TAP_BOUNDS, CANCEL_PLACE_NAME, CLOSE_IMAGE_CARD }
+    enum class CloseAction { TAP_BOUNDS, DISMISS_PLACE_NAME_OUTSIDE, CANCEL_PLACE_NAME, CLOSE_IMAGE_CARD }
     data class CloseTarget(
         val bounds: Rect,
         val evidence: String,
@@ -80,6 +80,10 @@ internal object BaiduPromotionDetector {
             }
         }
         if (BaiduPlaceNameSheetDetector.isVisible(snapshot, width, height)) {
+            BaiduPlaceNameSheetDetector.outsideDismissBounds(snapshot, width, height)?.let {
+                return CloseTarget(it, "地点名称菜单：复制地点名称／取消，点击上方空白处关闭", visual = false,
+                    action = CloseAction.DISMISS_PLACE_NAME_OUTSIDE)
+            }
             val sheet = BaiduPlaceNameSheetDetector.cancelableSheet(snapshot, width, height) ?: return null
             return CloseTarget(sheet.cancel.bounds, "地点名称菜单：复制地点名称／取消", visual = false,
                 action = CloseAction.CANCEL_PLACE_NAME)

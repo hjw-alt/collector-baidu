@@ -169,7 +169,8 @@ class CollectionEngine(
     @Volatile private var activeLocalTask: ScanTaskEntity? = null
     private var localJob: Job? = null
     // Scoped to the current station under runMutex; never active during idle or planned rest.
-    private var recoveryStage = RecoveryStage.OPEN_MAP
+    @Volatile private var recoveryStage = RecoveryStage.OPEN_MAP
+    val monitorStep: String get() = recoveryStage.name
     private var recoveryWatchdogEnabled = false
     private var recoveryWatchdog: RecoveryStageWatchdog? = null
 
@@ -2237,6 +2238,7 @@ class CollectionEngine(
             address = address,
             operator = operator,
             currentPrice = currentPrice,
+            priceTrendTitle = if (com.tigercode.evcollector.core.parser.DetailPageClassifier.hasUniformPrice(snapshot)) "全时段统一电价" else "",
             viewCount = viewCount,
             favoriteCount = recent,
             sourcePage = "BAIDU_DETAIL",
@@ -2248,6 +2250,7 @@ class CollectionEngine(
         tags = (existing.tags + incoming.tags).distinct(),
         businessHours = incoming.businessHours.ifBlank { existing.businessHours },
         currentPrice = incoming.currentPrice.ifBlank { existing.currentPrice },
+        priceTrendTitle = incoming.priceTrendTitle.ifBlank { existing.priceTrendTitle },
         viewCount = incoming.viewCount.ifBlank { existing.viewCount },
         favoriteCount = incoming.favoriteCount.ifBlank { existing.favoriteCount },
         fastAvailable = incoming.fastAvailable.ifBlank { existing.fastAvailable },

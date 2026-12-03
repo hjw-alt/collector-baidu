@@ -2,6 +2,9 @@ package com.tigercode.evcollector.network
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
+import com.tigercode.evcollector.core.engine.BaiduRestPhase
+import com.tigercode.evcollector.core.engine.BaiduWorkRestPolicy
 import com.tigercode.evcollector.AppPreferences
 import com.tigercode.evcollector.CollectionStatusNotifier
 import com.tigercode.evcollector.CooldownAlarmScheduler
@@ -24,7 +27,17 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
     "collectionMode" to if (!AppPreferences.isLocalQueueMode(context) && !AppPreferences.isMonitorMode(context)) "DEVICE_DISPATCH" else "OTHER",
     "deepSeekRecoveryTelemetry" to true,
     "deepSeekRecoveryEnabled" to DeepSeekKeyStore.isConfigured(context),
-)
+) + plannedRest(context)
+
+private fun plannedRest(context: Context): Map<String, Any> {
+    val state = AppPreferences.baiduWorkRestState(context)
+    val rest = if (state?.phase == BaiduRestPhase.RESTING) BaiduWorkRestPolicy.remainingMs(state, SystemClock.elapsedRealtime()) else 0L
+    val cooldown = AppPreferences.pacingCooldownUntil(context) - System.currentTimeMillis()
+    val remaining = maxOf(rest, cooldown)
+    if (remaining <= 0L) return emptyMap()
+    return mapOf("plannedRestKind" to (if (rest >= cooldown) "BAIDU_REST" else "COOLDOWN"),
+        "plannedRestSeconds" to (remaining + 999L) / 1000L)
+}
 
 class FleetStoppedException : CancellationException("收到全部停止指令")
 

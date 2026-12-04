@@ -360,7 +360,7 @@ class CollectionEngine(
                 throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到百度版本更新弹窗，尚未定位关闭按钮，停止操作背景页面")
             }
             if (service.isBaiduPlaceNameSheetVisible(snapshot)) {
-                throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到地点名称菜单，尚未定位安全关闭位置，停止操作背景页面")
+                throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到地点信息菜单，尚未定位安全关闭位置，停止操作背景页面")
             }
             if (BaiduCouponSheetDetector.isVisible(snapshot)) {
                 throw BaiduUiBlockedException(RecoveryCause.POPUP, "检测到充电优惠券套餐弹窗，尚未定位关闭按钮，停止点击背景价格入口")
@@ -400,7 +400,7 @@ class CollectionEngine(
                     throw BaiduUiBlockedException(RecoveryCause.POPUP, "百度版本更新弹窗仍未关闭，停止操作背景页面")
                 }
                 if (service.isBaiduPlaceNameSheetVisible(snapshot)) {
-                    throw BaiduUiBlockedException(RecoveryCause.POPUP, "地点名称菜单仍未关闭，停止操作背景页面")
+                    throw BaiduUiBlockedException(RecoveryCause.POPUP, "地点信息菜单仍未关闭，停止操作背景页面")
                 }
                 if (BaiduCouponSheetDetector.isVisible(snapshot)) {
                     throw BaiduUiBlockedException(RecoveryCause.POPUP, "充电优惠券套餐弹窗仍未关闭，停止点击背景价格入口")

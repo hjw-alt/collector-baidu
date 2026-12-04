@@ -324,7 +324,7 @@ class ChargingAccessibilityService : AccessibilityService() {
         val current = freshSnapshot() ?: return false
         val bounds = BaiduPlaceNameSheetDetector.outsideDismissBounds(current, screenWidthPx(), screenHeightPx())
             ?: return false
-        Log.i("BaiduPopupClose", "地点名称菜单：点击上方空白处关闭 bounds=$bounds")
+        Log.i("BaiduPopupClose", "地点信息菜单：点击上方空白处关闭 bounds=$bounds")
         return clickAt(bounds.centerX, bounds.centerY)
     }
 
@@ -367,11 +367,11 @@ class ChargingAccessibilityService : AccessibilityService() {
                     }
                 }
                 val cancel = matches.singleOrNull() ?: run {
-                    Log.w("BaiduPopupClose", "地点名称菜单：取消候选=${nodes.size}，安全匹配=${matches.size}，未点击")
+                    Log.w("BaiduPopupClose", "地点信息菜单：取消候选=${nodes.size}，安全匹配=${matches.size}，未点击")
                     return false
                 }
                 val accepted = cancel.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                Log.i("BaiduPopupClose", "地点名称菜单：取消 ACTION_CLICK accepted=$accepted")
+                Log.i("BaiduPopupClose", "地点信息菜单：取消 ACTION_CLICK accepted=$accepted")
                 return accepted
             } finally {
                 nodes.forEach { it.recycle() }
@@ -394,7 +394,7 @@ class ChargingAccessibilityService : AccessibilityService() {
                 throw IllegalStateException("百度版本更新弹窗仍在，但关闭按钮不可用")
             }
             if (isBaiduPlaceNameSheetVisible(current)) {
-                throw IllegalStateException("地点名称菜单仍在，但安全关闭位置不可用，停止操作背景页面")
+                throw IllegalStateException("地点信息菜单仍在，但安全关闭位置不可用，停止操作背景页面")
             }
             if (target.visual) throw IllegalStateException("暂时无法重新定位百度广告关闭按钮")
             return current

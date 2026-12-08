@@ -1,6 +1,9 @@
 package com.tigercode.evcollector.recovery
 
 import com.google.gson.Gson
+import com.google.gson.JsonObject
+import com.tigercode.evcollector.network.RecoveryEventRequest
+import com.tigercode.evcollector.network.RecoveryUsage
 import com.tigercode.evcollector.core.model.NodeSnapshot
 import com.tigercode.evcollector.core.model.Rect
 import kotlinx.coroutines.CancellationException
@@ -65,6 +68,43 @@ class BaiduAiRecoveryTest {
             """{"action":"PAUSE_AND_BACK"}{"action":"NONE"}""",
         )) assertNull(content, DeepSeekRecoveryClient.parse(reply(content), allowed))
         assertNull(DeepSeekRecoveryClient.parse(reply("""{"action":"PAUSE_AND_BACK"}""", "length"), allowed))
+    }
+
+    @Test fun `real response usage is serialized for the recovery monitor`() {
+        val gson = Gson()
+        val body = gson.fromJson(reply("""{"action":"PAUSE_AND_BACK"}"""), JsonObject::class.java)
+        body.add("usage", gson.fromJson("""{"prompt_tokens":873,"completion_tokens":62,"total_tokens":935}""", JsonObject::class.java))
+        val allowed = setOf(RecoveryDecision.PAUSE_AND_BACK)
+        val result = DeepSeekRecoveryClient.parseResponse(body.toString(), allowed, emptySet(), 200)
+        assertEquals(RecoveryModelStatus.DECISION, result.status)
+        assertEquals(RecoveryUsage(873, 62, 935), result.usage)
+        val payload = gson.toJsonTree(RecoveryEventRequest("invocation", "SEARCH", "POPUP", "RESUMED", usage = result.usage)).asJsonObject
+        val usage = payload.getAsJsonObject("usage")
+        assertEquals(873, usage.get("promptTokens").asInt)
+        assertEquals(62, usage.get("completionTokens").asInt)
+        assertEquals(935, usage.get("totalTokens").asInt)
+
+        body.remove("choices")
+        val invalid = DeepSeekRecoveryClient.parseResponse(body.toString(), allowed, emptySet())
+        assertEquals(RecoveryModelStatus.INVALID_RESPONSE, invalid.status)
+        assertEquals(result.usage, invalid.usage)
+    }
+
+    @Test fun `missing or invalid usage leaves an otherwise valid recommendation intact`() {
+        val gson = Gson()
+        val response = reply("""{"action":"PAUSE_AND_BACK"}""")
+        val allowed = setOf(RecoveryDecision.PAUSE_AND_BACK)
+        for (usage in listOf(null, "null", """{"total_tokens":5}""",
+            """{"prompt_tokens":3,"completion_tokens":2,"total_tokens":6}""",
+            """{"prompt_tokens":3,"completion_tokens":2.5,"total_tokens":5.5}""",
+            """{"prompt_tokens":"3","completion_tokens":2,"total_tokens":5}""",
+        )) {
+            val body = gson.fromJson(response, JsonObject::class.java)
+            if (usage != null) body.add("usage", gson.fromJson(usage, com.google.gson.JsonElement::class.java))
+            val result = DeepSeekRecoveryClient.parseResponse(body.toString(), allowed, emptySet())
+            assertEquals(RecoveryModelStatus.DECISION, result.status)
+            assertNull(result.usage)
+        }
     }
 
     private val homeSearch = NodeSnapshot(viewId = "com.baidu.BaiduMap:id/maphome_searchbar_bg", bounds = Rect(12, 65, 520, 132))

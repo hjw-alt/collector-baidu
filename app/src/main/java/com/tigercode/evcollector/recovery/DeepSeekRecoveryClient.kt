@@ -5,6 +5,7 @@ import com.google.gson.JsonObject
 import com.google.gson.Strictness
 import com.google.gson.stream.JsonReader
 import com.google.gson.stream.JsonToken
+import com.tigercode.evcollector.network.RecoveryUsage
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.io.StringReader
@@ -25,6 +26,7 @@ internal data class RecoveryModelResult(
     val status: RecoveryModelStatus,
     val recommendation: RecoveryRecommendation? = null,
     val httpStatus: Int? = null,
+    val usage: RecoveryUsage? = null,
 )
 
 internal object DeepSeekRecoveryClient {
@@ -94,11 +96,8 @@ internal object DeepSeekRecoveryClient {
                     if (!it.isSuccessful) return@use RecoveryModelResult(RecoveryModelStatus.HTTP_ERROR, httpStatus = it.code)
                     try {
                         val source = it.body?.source()
-                        val decision = if (source != null && !source.request(MAX_RESPONSE_BYTES + 1)) {
-                            parse(source.readUtf8(), evidence.allowedActions, evidence.clickableNodeIds)
-                        } else null
-                        val status = if (decision == null) RecoveryModelStatus.INVALID_RESPONSE else RecoveryModelStatus.DECISION
-                        RecoveryModelResult(status, decision, it.code)
+                        val body = if (source != null && !source.request(MAX_RESPONSE_BYTES + 1)) source.readUtf8() else null
+                        parseResponse(body, evidence.allowedActions, evidence.clickableNodeIds, it.code)
                     } catch (error: IOException) {
                         val status = if (error is InterruptedIOException) RecoveryModelStatus.TIMEOUT else RecoveryModelStatus.NETWORK_ERROR
                         RecoveryModelResult(status, httpStatus = it.code)
@@ -110,8 +109,41 @@ internal object DeepSeekRecoveryClient {
         onEnqueued()
     }
 
-    fun parse(body: String, allowed: Set<RecoveryDecision>, clickableIds: Set<String> = emptySet()): RecoveryRecommendation? = try {
-        val choices = gson.fromJson(body, JsonObject::class.java)?.getAsJsonArray("choices") ?: error("choices")
+    fun parseResponse(
+        body: String?,
+        allowed: Set<RecoveryDecision>,
+        clickableIds: Set<String>,
+        httpStatus: Int? = null,
+    ): RecoveryModelResult {
+        val response = body?.let { runCatching { gson.fromJson(it, JsonObject::class.java) }.getOrNull() }
+        val decision = response?.let { parseRecommendation(it, allowed, clickableIds) }
+        val status = if (decision == null) RecoveryModelStatus.INVALID_RESPONSE else RecoveryModelStatus.DECISION
+        return RecoveryModelResult(status, decision, httpStatus, response?.let(::readUsage))
+    }
+
+    fun parse(body: String, allowed: Set<RecoveryDecision>, clickableIds: Set<String> = emptySet()): RecoveryRecommendation? =
+        parseResponse(body, allowed, clickableIds).recommendation
+
+    private fun readUsage(response: JsonObject): RecoveryUsage? = runCatching {
+        val usage = response.getAsJsonObject("usage") ?: return null
+        fun count(key: String): Int {
+            val value = usage.getAsJsonPrimitive(key)
+            require(value.isNumber)
+            return requireNotNull(value.asString.toIntOrNull()).also { require(it in 0..10_000_000) }
+        }
+        val prompt = count("prompt_tokens")
+        val completion = count("completion_tokens")
+        val total = count("total_tokens")
+        require(total == prompt + completion)
+        RecoveryUsage(prompt, completion, total)
+    }.getOrNull()
+
+    private fun parseRecommendation(
+        response: JsonObject,
+        allowed: Set<RecoveryDecision>,
+        clickableIds: Set<String>,
+    ): RecoveryRecommendation? = try {
+        val choices = response.getAsJsonArray("choices") ?: error("choices")
         require(choices.size() == 1)
         val choice = choices[0].asJsonObject
         require(choice.get("finish_reason").asString == "stop")

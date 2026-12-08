@@ -175,6 +175,12 @@ data class FleetStopResponse(
     @SerializedName("deviceCount") val deviceCount: Int = 0,
 )
 
+data class RecoveryUsage(
+    @SerializedName("promptTokens") val promptTokens: Int,
+    @SerializedName("completionTokens") val completionTokens: Int,
+    @SerializedName("totalTokens") val totalTokens: Int,
+)
+
 data class RecoveryEventRequest(
     @SerializedName("invocationId") val invocationId: String,
     @SerializedName("stage") val stage: String,
@@ -185,6 +191,7 @@ data class RecoveryEventRequest(
     @SerializedName("modelMs") val modelMs: Long? = null,
     @SerializedName("httpStatus") val httpStatus: Int? = null,
     @SerializedName("appliedActions") val appliedActions: Int = 0,
+    @SerializedName("usage") val usage: RecoveryUsage? = null,
 )
 
 interface ServerApi {

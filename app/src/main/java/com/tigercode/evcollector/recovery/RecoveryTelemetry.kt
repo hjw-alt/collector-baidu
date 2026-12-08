@@ -42,6 +42,7 @@ internal class RecoveryTelemetry(context: Context, evidence: RecoveryEvidence) {
             modelMs = modelMs.coerceIn(0, 120_000),
             httpStatus = result.httpStatus,
             appliedActions = appliedActions,
+            usage = result.usage,
         ))
     }
 

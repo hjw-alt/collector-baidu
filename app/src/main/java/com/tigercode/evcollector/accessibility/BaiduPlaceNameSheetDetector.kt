@@ -3,7 +3,7 @@ package com.tigercode.evcollector.accessibility
 import com.tigercode.evcollector.core.model.NodeSnapshot
 import com.tigercode.evcollector.core.model.Rect
 
-/** The place-name action sheet observed on Baidu's charging-station detail page. */
+/** The place-name/address action sheets observed on Baidu's charging-station detail page. */
 internal object BaiduPlaceNameSheetDetector {
     data class CancelableSheet(
         val panel: NodeSnapshot,
@@ -14,11 +14,13 @@ internal object BaiduPlaceNameSheetDetector {
 
     // The captured WebView extends three pixels past the actual window edges.
     private const val EDGE_ROUNDING_PX = 4
-    private const val COPY = "复制地点名称"
+    private val COPY_LABELS = setOf("复制地点名称", "复制地址")
     private const val CANCEL = "取消"
 
     private fun hasLabel(node: NodeSnapshot, label: String): Boolean =
         node.text.trim() == label || node.contentDescription.trim() == label
+
+    private fun hasCopyLabel(node: NodeSnapshot): Boolean = COPY_LABELS.any { hasLabel(node, it) }
 
     private fun descendants(root: NodeSnapshot): List<NodeSnapshot> = buildList {
         fun walk(node: NodeSnapshot) {
@@ -46,8 +48,8 @@ internal object BaiduPlaceNameSheetDetector {
             panel.children.size !in 2..4) return false
         val title = panel.children[0]
         val copy = panel.children[1]
-        if (title.text.isBlank() || hasLabel(title, COPY) || hasLabel(title, CANCEL) ||
-            !hasLabel(copy, COPY) || panel.children.drop(2).any { !hasLabel(it, CANCEL) }) return false
+        if (title.text.isBlank() || hasCopyLabel(title) || hasLabel(title, CANCEL) ||
+            !hasCopyLabel(copy) || panel.children.drop(2).any { !hasLabel(it, CANCEL) }) return false
         // Both visible rows must belong to this bottom sheet, not unrelated background controls.
         return listOf(title, copy).all {
             val r = it.bounds

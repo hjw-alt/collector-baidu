@@ -37,7 +37,7 @@ class BaiduPlaceNameSheetDetectorTest {
         assertTrue(target.bounds.left >= 0 && target.bounds.right <= width)
         assertTrue(target.bounds.top >= 0 && target.bounds.bottom <= height)
         fun findPanel(node: NodeSnapshot): NodeSnapshot? =
-            if (node.children.getOrNull(1)?.text == "复制地点名称") node
+            if (node.children.getOrNull(1)?.text in setOf("复制地点名称", "复制地址")) node
             else node.children.firstNotNullOfOrNull(::findPanel)
         val panel = checkNotNull(findPanel(page))
         assertTrue("Tap must stay above the menu, title and copy action", target.bounds.bottom < panel.bounds.top)
@@ -142,5 +142,36 @@ class BaiduPlaceNameSheetDetectorTest {
     @Test fun disabledCopyRowIsNotEvidenceForATappableBackdrop() {
         val page = map(fixture()) { if (it.text == "复制地点名称") it.copy(enabled = false) else it }
         assertNull(BaiduPlaceNameSheetDetector.outsideDismissBounds(page, 1080, 2280))
+    }
+
+    @Test fun capturedAddressMenuUsesBackdropWithFullWindowCoordinates() {
+        val page = fixture("/baidu-address-sheet-app.xml")
+        assertTrue(BaiduPlaceNameSheetDetector.isVisible(page, 1080, 2068))
+        assertBackdropTarget(page, 1080, 2068)
+        assertEquals(Rect(0, 2142, 1083, 2283),
+            BaiduPlaceNameSheetDetector.cancelableSheet(page, 1080, 2068)?.cancel?.bounds)
+    }
+
+    @Test fun addressMenuWithZeroBoundsCancelStillUsesBackdrop() {
+        val page = map(fixture("/baidu-address-sheet-app.xml")) {
+            if (it.text == "取消") it.copy(bounds = Rect()) else it
+        }
+        assertBackdropTarget(page, 1080, 2068)
+    }
+
+    @Test fun addressCopyLabelOutsideTheMenuDoesNotQualify() {
+        val page = map(fixture("/baidu-address-sheet-app.xml")) {
+            if (it.text == "复制地址") it.copy(text = "其他操作") else it
+        }.let { it.copy(children = it.children + NodeSnapshot(text = "复制地址", clickable = true)) }
+        assertFalse(BaiduPlaceNameSheetDetector.isVisible(page, 1080, 2068))
+        assertNull(BaiduPromotionDetector.fromNodes(page, 1080, 2068))
+    }
+
+    @Test fun addressMenuWithoutDetailContextDoesNotQualify() {
+        val page = map(fixture("/baidu-address-sheet-app.xml")) {
+            if (it.text == "地点详情") it.copy(text = "搜索结果") else it
+        }
+        assertFalse(BaiduPlaceNameSheetDetector.isVisible(page, 1080, 2068))
+        assertNull(BaiduPromotionDetector.fromNodes(page, 1080, 2068))
     }
 }

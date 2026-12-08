@@ -81,11 +81,11 @@ internal object BaiduPromotionDetector {
         }
         if (BaiduPlaceNameSheetDetector.isVisible(snapshot, width, height)) {
             BaiduPlaceNameSheetDetector.outsideDismissBounds(snapshot, width, height)?.let {
-                return CloseTarget(it, "地点名称菜单：复制地点名称／取消，点击上方空白处关闭", visual = false,
+                return CloseTarget(it, "地点信息菜单：复制地点名称或复制地址／取消，点击上方空白处关闭", visual = false,
                     action = CloseAction.DISMISS_PLACE_NAME_OUTSIDE)
             }
             val sheet = BaiduPlaceNameSheetDetector.cancelableSheet(snapshot, width, height) ?: return null
-            return CloseTarget(sheet.cancel.bounds, "地点名称菜单：复制地点名称／取消", visual = false,
+            return CloseTarget(sheet.cancel.bounds, "地点信息菜单：复制地点名称或复制地址／取消", visual = false,
                 action = CloseAction.CANCEL_PLACE_NAME)
         }
         BaiduCouponSheetDetector.closeBounds(snapshot, width, height)?.let {

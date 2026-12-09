@@ -467,7 +467,8 @@ class CollectorKeepAliveService : Service() {
                     8_000L
                 }
                 is SyncOutcome.NoTask -> {
-                    val message = "当前暂无待领取任务，正在等待新任务"
+                    val message = outcome.message
+                    if (outcome.finished) AppPreferences.setScanning(this@CollectorKeepAliveService, false)
                     AppPreferences.setRemoteStatus(
                         this@CollectorKeepAliveService,
                         "等待任务",

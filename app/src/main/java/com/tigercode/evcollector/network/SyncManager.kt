@@ -47,8 +47,9 @@ class SyncManager(
     suspend fun runOnce(): SyncOutcome {
         return withContext(Dispatchers.IO) {
             val deviceCode = AppPreferences.deviceCode(context)
+            val nonformalMode = AppPreferences.isNonformalMode(context)
             // Keep the existing protocol key; fixed station membership and count come from the server.
-            val collectionMode = "MONITOR_BAIDU_MIN240_499"
+            val collectionMode = if (nonformalMode) "MONITOR_BAIDU_NONFORMAL" else "MONITOR_BAIDU_MIN240_499"
             var claimedTask: RemoteTaskDto? = null
             var api: ServerApi? = null
             var leaseRenewJob: Job? = null
@@ -61,8 +62,12 @@ class SyncManager(
                 val activeApi = api
                 val registerResponse = DeviceRegistrationClient.register(context)
                 val scopeCount = registerResponse.priorityStationScopes?.get("BAIDU_MIN240_499")
-                if (scopeCount == null || scopeCount <= 0) {
+                if (!nonformalMode && (scopeCount == null || scopeCount <= 0)) {
                     throw IllegalStateException("服务器尚未提供有效的百度固定名单循环调度，请先更新服务器")
+                }
+                if (nonformalMode && registerResponse.features?.get("nonformalPileDetails") != 1) {
+                    AppPreferences.setScanning(context, false)
+                    error("服务端尚未部署名单外电桩详情采集，请先部署")
                 }
                 activeApi.heartbeat(
                     HeartbeatRequest(
@@ -75,7 +80,7 @@ class SyncManager(
                     )
                 )
 
-                reportStatus("正在领取百度固定名单循环采集任务")
+                reportStatus(if (nonformalMode) "正在领取名单外站点，百度先采一次" else "正在领取百度固定名单循环采集任务")
                 val controlApi = FleetControlClient.api(context)
                 FleetControlClient.requireAllowed(context, controlApi)
                 val taskJob = currentCoroutineContext().job
@@ -122,7 +127,16 @@ class SyncManager(
                         leaseToken = "",
                         remoteTasksOnly = true,
                     )
-                    return@withContext SyncOutcome.NoTask
+                    val finished = claim.reason in setOf("NONFORMAL_BAIDU_COMPLETED", "NONFORMAL_COMPLETED")
+                    val message = when (claim.reason) {
+                        "NONFORMAL_BAIDU_COMPLETED" -> "百度名单外任务已完成；待高德端完成转入补采"
+                        "NONFORMAL_COMPLETED" -> "本批名单外站点及高德补采已结束"
+                        "NONFORMAL_WAITING_FOR_BAIDU" -> "等待百度转入名单外补采任务"
+                        "NONFORMAL_NOT_STARTED" -> "请先在百度端建立名单外采集批次"
+                        "NONFORMAL_APP_UPDATE_REQUIRED" -> "请更新App和服务端后使用名单外入口"
+                        else -> "当前暂无待领取任务，正在等待新任务"
+                    }
+                    return@withContext SyncOutcome.NoTask(message, finished)
                 }
 
                 if (claim.reason == "CLAIMED_FAILED_RETRY") {
@@ -160,7 +174,8 @@ class SyncManager(
                             latitude = task.stationLatitude,
                             longitude = task.stationLongitude,
                             remoteTaskId = task.id,
-                            dailyTariff = task.dailyTariff,
+                            dailyTariff = if (nonformalMode) null else task.dailyTariff,
+                            requirePileDetails = task.requirePileDetails,
                             canRecover = { !leaseLost.get() },
                         ) ?: throw IllegalStateException("未采集到目标站点: $requestedName")
                         listOf(detail)
@@ -176,7 +191,8 @@ class SyncManager(
                             latitude = task.stationLatitude,
                             longitude = task.stationLongitude,
                             remoteTaskId = task.id,
-                            dailyTariff = task.dailyTariff,
+                            dailyTariff = if (nonformalMode) null else task.dailyTariff,
+                            requirePileDetails = task.requirePileDetails,
                             canRecover = { !leaseLost.get() },
                         ) ?: throw IllegalStateException("未采集到目标站点: $requestedName")
                         listOf(detail)
@@ -619,5 +635,8 @@ sealed class SyncOutcome {
         val reason: String,
     ) : SyncOutcome()
     data class Failed(val message: String) : SyncOutcome()
-    object NoTask : SyncOutcome()
+    data class NoTask(
+        val message: String = "当前暂无待领取任务，正在等待新任务",
+        val finished: Boolean = false,
+    ) : SyncOutcome()
 }

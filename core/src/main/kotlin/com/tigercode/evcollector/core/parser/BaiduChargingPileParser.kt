@@ -41,7 +41,7 @@ object BaiduChargingPileParser {
 
     fun isPilePage(root: NodeSnapshot): Boolean {
         val values = texts(root).map { it.text }
-        return values.any { it == "充电桩详情" } ||
+        return values.any { it == "充电桩详情" || it == "电桩详情" } ||
             (values.any { allPattern.containsMatchIn(it) } &&
                 values.any { idPattern.containsMatchIn(it) || it.contains("额定功率") || countPattern.containsMatchIn(it) })
     }
@@ -49,7 +49,7 @@ object BaiduChargingPileParser {
     /** 明确的空详情页没有“全部”标签，须与仍在加载的页面区分。 */
     fun isEmptyPilePage(root: NodeSnapshot): Boolean {
         val values = texts(root).map { it.text.replace(Regex("\\s+"), "") }
-        return values.any { it == "充电桩详情" } &&
+        return values.any { it == "充电桩详情" || it == "电桩详情" } &&
             values.any { it == "暂无详情" || it.contains("更多详情接入中") } &&
             values.none { allPattern.containsMatchIn(it) || idPattern.containsMatchIn(it) }
     }

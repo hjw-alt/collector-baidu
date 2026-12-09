@@ -279,7 +279,8 @@ class CollectionEngine(
         remoteTaskId: String,
         dailyTariff: DailyTariffCache? = null,
         canRecover: () -> Boolean = { true },
-    ): StationDetail? = runStationTask(stationId, stationName, address, latitude, longitude, remoteTaskId, dailyTariff, canRecover)
+        requirePileDetails: Boolean = false,
+    ): StationDetail? = runStationTask(stationId, stationName, address, latitude, longitude, remoteTaskId, dailyTariff, canRecover, requirePileDetails)
 
     suspend fun runStationTask(
         stationId: String,
@@ -290,13 +291,14 @@ class CollectionEngine(
         remoteTaskId: String,
         dailyTariff: DailyTariffCache? = null,
         canRecover: () -> Boolean = { true },
+        requirePileDetails: Boolean = false,
     ): StationDetail? = withContext(Dispatchers.Main.immediate) {
         runMutex.withLock {
             stopRequested = false
             running = true
             val startedAt = System.currentTimeMillis()
             try {
-                val detail = collectDetailWithRecovery(stationName, address, dailyTariff, canRecover)
+                val detail = collectDetailWithRecovery(stationName, address, dailyTariff, canRecover, requirePileDetails)
                 if (detail != null) {
                     saveDetail(stationName, address, latitude, longitude, stationId, remoteTaskId, detail)
                     emit(CollectionState.DONE, "已采集 ${detail.stationName}", 1, detail.stationName)
@@ -423,7 +425,9 @@ class CollectionEngine(
 
     private suspend fun collectDetailWithRecovery(
         stationName: String, address: String, dailyTariff: DailyTariffCache?, canRecover: () -> Boolean,
+        requirePileDetails: Boolean = false,
     ): StationDetail {
+        if (requirePileDetails) return collectDetail(stationName, address, null, requirePileDetails = true)
         recoveryWatchdogEnabled = DeepSeekKeyStore.isConfigured(context)
         try {
             return runBaiduAiFallback(
@@ -663,7 +667,7 @@ class CollectionEngine(
         throw IllegalStateException("百度地图重开后12秒内未恢复可读取的地图页面")
     }
 
-    private suspend fun collectDetail(stationName: String, address: String, dailyTariff: DailyTariffCache? = null): StationDetail {
+    private suspend fun collectDetail(stationName: String, address: String, dailyTariff: DailyTariffCache? = null, requirePileDetails: Boolean = false): StationDetail {
         emit(CollectionState.WAITING_SERVICE, "检查无障碍服务", 0, stationName)
         val service = waitForService() ?: throw IllegalStateException("无障碍服务未连接")
         runRecoveryStage(RecoveryStage.OPEN_MAP) { ensureBaiduForeground(service) }
@@ -690,6 +694,7 @@ class CollectionEngine(
 
         // 4. 解析详情
         var detail = runRecoveryStage(RecoveryStage.READ_DETAIL) { readBaiduDetail(service, stationName, address, detailSnapshot) }
+        if (requirePileDetails) detail = collectBaiduPileDetails(service, detail)
         var resultPeriods: List<PricePeriod> = emptyList()
         var priceReadAt = 0L
 
@@ -2297,6 +2302,85 @@ class CollectionEngine(
         return detail
     }
 
+    /** Reuse the existing Baidu card/list parser; summary counts alone are not pile details. */
+    private suspend fun collectBaiduPileDetails(
+        service: ChargingAccessibilityService, initial: StationDetail,
+    ): StationDetail {
+        var expected = listOf(initial.fastTotal, initial.superTotal, initial.slowTotal)
+            .mapNotNull { it.toIntOrNull() }.sum()
+        var entered = false
+        var piles = emptyList<com.tigercode.evcollector.core.model.ChargingPileDetail>()
+        val visitedTypes = mutableSetOf<String>()
+        for (category in 0..2) {
+            checkStop()
+            val station = service.freshSnapshot() ?: break
+            val card = BaiduChargingPileParser.cards(station).firstOrNull {
+                it.type !in visitedTypes && (it.total.toIntOrNull() ?: 0) > 0
+            } ?: break
+            visitedTypes += card.type
+            if (!service.clickAt(card.bounds.centerX, card.bounds.centerY)) continue
+            var page: NodeSnapshot? = null
+            val deadline = System.currentTimeMillis() + 8_000L
+            while (System.currentTimeMillis() < deadline) {
+                checkStop()
+                page = service.freshSnapshot()?.takeIf { BaiduChargingPileParser.isPilePage(it) }
+                if (page != null) break
+                delay(400L)
+            }
+            if (page == null) {
+                throw IllegalStateException("点击电桩卡片后未确认列表，本次任务转高德: ${initial.stationName}")
+            }
+            entered = true
+            try {
+                BaiduChargingPileParser.findAllTab(page)?.let { all ->
+                    service.clickAt(all.centerX, all.centerY)
+                    delay(700L)
+                }
+                var previous = ""
+                var unchanged = 0
+                for (scroll in 0..30) {
+                    checkStop()
+                    val fresh = service.freshSnapshot() ?: break
+                    if (!BaiduChargingPileParser.isPilePage(fresh)) break
+                    if (BaiduChargingPileParser.isEmptyPilePage(fresh)) break
+                    val parsed = BaiduChargingPileParser.parse(fresh, initial)
+                    expected = maxOf(expected, parsed.expectedTotal)
+                    val before = piles.size
+                    piles = BaiduChargingPileParser.merge(piles, parsed.piles)
+                    val signature = BaiduChargingPileParser.visibleSignature(fresh)
+                    unchanged = if (piles.size == before && signature == previous) unchanged + 1 else 0
+                    previous = signature
+                    emit(CollectionState.READING_DETAIL, "读取电桩详情 ${piles.size}/${expected.takeIf { it > 0 } ?: "?"}", 0, initial.stationName)
+                    if (expected > 0 && piles.size == expected) break
+                    if (unchanged >= 3 || scroll == 30) break
+                    val height = service.screenHeightPx()
+                    val region = Rect(0, height / 3, service.screenWidthPx(), height * 94 / 100)
+                    if (!service.scrollWithin(region, height * 30 / 100)) break
+                    delay(950L)
+                }
+            } finally {
+                var closed = false
+                for (back in 0..1) {
+                    service.globalBack()
+                    delay(900L)
+                    val fresh = service.freshSnapshot()
+                    if (fresh != null && !BaiduChargingPileParser.isPilePage(fresh)) {
+                        closed = true
+                        break
+                    }
+                }
+                check(closed) { "电桩详情未能关闭，本次任务结束" }
+            }
+            if (com.tigercode.evcollector.core.engine.PileDetailsPolicy.isComplete(expected, piles)) break
+        }
+        val complete = entered && com.tigercode.evcollector.core.engine.PileDetailsPolicy.isComplete(expected, piles)
+        AppPreferences.appendLog(context, "名单外电桩详情: entered=$entered complete=$complete count=${piles.size}/$expected")
+        return initial.copy(
+            pileDetailsRequired = true, pileDetailsEntered = entered, pileDetailsComplete = complete,
+            pileDetailsExpectedTotal = expected, chargingPileTotal = expected, chargingPiles = piles,
+        )
+    }
+
     private fun visiblePriceEntry(service: ChargingAccessibilityService, snapshot: NodeSnapshot): Rect? =
         BaiduPriceEntryFinder.find(snapshot, service.screenWidthPx(), service.screenHeightPx())
 
@@ -2496,11 +2580,15 @@ class CollectionEngine(
             "priceTrendTitle" to detail.priceTrendTitle,
             "fastPrices" to detail.fastPrices,
             "slowPrices" to detail.slowPrices,
+            "pileDetailsRequired" to detail.pileDetailsRequired,
+            "pileDetailsEntered" to detail.pileDetailsEntered,
+            "pileDetailsComplete" to detail.pileDetailsComplete,
+            "pileDetailsExpectedTotal" to detail.pileDetailsExpectedTotal,
             "chargingPileCount" to detail.chargingPiles.size,
             "chargingPileTotal" to detail.chargingPileTotal,
             "chargingPiles" to detail.chargingPiles,
             // 本轮实时空闲数和总数来自详情首页卡片。
-            "pileStatusSource" to "DETAIL_CARD",
+            "pileStatusSource" to if (detail.pileDetailsEntered) "PILE_DETAILS" else "DETAIL_CARD",
             "latitude" to latitude,
             "longitude" to longitude,
             "searchQuery" to fallbackName,

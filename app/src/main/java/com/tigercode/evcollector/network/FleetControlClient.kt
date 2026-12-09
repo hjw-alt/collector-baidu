@@ -23,8 +23,14 @@ internal fun collectorCapabilities(context: Context): Map<String, Any> = mapOf(
     "model" to Build.MODEL,
     "fleetStopSupported" to true,
     "remoteDeviceControl" to 1,
+    "nonformalPileDetails" to 1,
+    "nonformalMode" to AppPreferences.isNonformalMode(context),
     "collectionRunning" to AppPreferences.isScanning(context),
-    "collectionMode" to if (!AppPreferences.isLocalQueueMode(context) && !AppPreferences.isMonitorMode(context)) "DEVICE_DISPATCH" else "OTHER",
+    "collectionMode" to when {
+        AppPreferences.isNonformalMode(context) -> "NONFORMAL_DETAIL"
+        !AppPreferences.isLocalQueueMode(context) && !AppPreferences.isMonitorMode(context) -> "DEVICE_DISPATCH"
+        else -> "OTHER"
+    },
     "deepSeekRecoveryTelemetry" to true,
     "deepSeekRecoveryEnabled" to DeepSeekKeyStore.isConfigured(context),
 ) + plannedRest(context)

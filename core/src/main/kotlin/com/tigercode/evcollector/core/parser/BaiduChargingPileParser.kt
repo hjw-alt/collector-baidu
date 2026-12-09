@@ -28,12 +28,12 @@ object BaiduChargingPileParser {
     private val allPattern = Regex("^全部(?:\\s|空|共|[（(0-9]|$)")
     private val statuses = setOf("空闲", "使用中", "充电中", "占用", "已占用", "占用中", "故障", "离线", "未更新", "未知", "不可用", "维护中")
 
-    private data class TextNode(val text: String, val bounds: Rect)
+    private data class TextNode(val text: String, val bounds: Rect, val enabled: Boolean)
 
     private fun texts(root: NodeSnapshot): List<TextNode> = buildList {
         fun walk(node: NodeSnapshot) {
             val text = node.text.ifBlank { node.contentDescription }.trim()
-            if (text.isNotEmpty()) add(TextNode(text, node.bounds))
+            if (node.visibleToUser && text.isNotEmpty()) add(TextNode(text, node.bounds, node.enabled))
             node.children.forEach(::walk)
         }
         walk(root)
@@ -54,10 +54,31 @@ object BaiduChargingPileParser {
             values.none { allPattern.containsMatchIn(it) || idPattern.containsMatchIn(it) }
     }
 
-    fun findAllTab(root: NodeSnapshot): Rect? = texts(root)
-        .filter { it.bounds.isValid && allPattern.containsMatchIn(it.text) }
-        .minByOrNull { it.bounds.width.toLong() * it.bounds.height }
-        ?.bounds
+    fun findAllTab(root: NodeSnapshot): Rect? {
+        if (!isPilePage(root)) return null
+        val values = texts(root)
+        val firstDeviceTop = values.filter { it.bounds.isValid && idPattern.containsMatchIn(it.text) }
+            .minOfOrNull { it.bounds.top } ?: Int.MAX_VALUE
+        return values.filter {
+            it.enabled && it.bounds.isValid && it.bounds.bottom <= firstDeviceTop &&
+                allPattern.containsMatchIn(it.text)
+        }.minByOrNull { it.bounds.width.toLong() * it.bounds.height }?.bounds
+    }
+
+    /** A complete category with room for another row is still filtered, even if a tap was dispatched. */
+    fun isClearlyFilteredList(root: NodeSnapshot): Boolean {
+        val parsed = parse(root, StationDetail())
+        if (parsed.piles.isEmpty() || parsed.expectedTotal <= parsed.piles.size) return false
+        val devices = texts(root).filter { it.bounds.isValid && idPattern.containsMatchIn(it.text) }
+            .distinctBy { idPattern.find(it.text)?.groupValues?.get(1) }.sortedBy { it.bounds.top }
+        if (devices.size != parsed.piles.size || devices.isEmpty() || !root.bounds.isValid) return false
+        if (tabSummaries(root).none { it.total.toIntOrNull() == devices.size }) return false
+        val last = devices.last().bounds
+        val rowHeight = devices.zipWithNext { a, b -> b.bounds.top - a.bounds.top }
+            .filter { it > 0 }.sorted().let { it.getOrNull(it.size / 2) }
+            ?: maxOf(last.height * 4, root.bounds.height / 10)
+        return last.bottom + rowHeight * 2 <= root.bounds.bottom
+    }
 
     /** Match each column separately, so two adjacent cards cannot exchange counts or power. */
     fun cards(root: NodeSnapshot): List<Card> {
@@ -182,6 +203,16 @@ object BaiduChargingPileParser {
         .groupBy(::identity)
         .values
         .map { samePile -> ChargingPileDialogParser.merge(emptyList(), samePile).single() }
+
+    /** Leave a clipped bottom row for the next overlapping screen, but wait for unread rows above it. */
+    fun fullyVisibleDeviceIds(root: NodeSnapshot): Set<String> = texts(root)
+        .filter {
+            it.bounds.isValid && (!root.bounds.isValid ||
+                (it.bounds.top >= root.bounds.top + it.bounds.height &&
+                    it.bounds.bottom + it.bounds.height <= root.bounds.bottom))
+        }
+        .mapNotNull { idPattern.find(it.text)?.groupValues?.get(1) }
+        .toSet()
 
     fun visibleSignature(root: NodeSnapshot): String = texts(root)
         .filter { it.bounds.isValid && idPattern.containsMatchIn(it.text) }

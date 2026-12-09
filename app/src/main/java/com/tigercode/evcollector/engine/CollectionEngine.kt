@@ -2332,32 +2332,27 @@ class CollectionEngine(
             }
             entered = true
             try {
-                BaiduChargingPileParser.findAllTab(page)?.let { all ->
-                    service.clickAt(all.centerX, all.centerY)
-                    delay(700L)
-                }
-                var previous = ""
-                var unchanged = 0
-                for (scroll in 0..30) {
-                    checkStop()
-                    val fresh = service.freshSnapshot() ?: break
-                    if (!BaiduChargingPileParser.isPilePage(fresh)) break
-                    if (BaiduChargingPileParser.isEmptyPilePage(fresh)) break
-                    val parsed = BaiduChargingPileParser.parse(fresh, initial)
-                    expected = maxOf(expected, parsed.expectedTotal)
-                    val before = piles.size
-                    piles = BaiduChargingPileParser.merge(piles, parsed.piles)
-                    val signature = BaiduChargingPileParser.visibleSignature(fresh)
-                    unchanged = if (piles.size == before && signature == previous) unchanged + 1 else 0
-                    previous = signature
-                    emit(CollectionState.READING_DETAIL, "读取电桩详情 ${piles.size}/${expected.takeIf { it > 0 } ?: "?"}", 0, initial.stationName)
-                    if (expected > 0 && piles.size == expected) break
-                    if (unchanged >= 3 || scroll == 30) break
-                    val height = service.screenHeightPx()
-                    val region = Rect(0, height / 3, service.screenWidthPx(), height * 94 / 100)
-                    if (!service.scrollWithin(region, height * 30 / 100)) break
-                    delay(950L)
-                }
+                val parsed = readBaiduPileList(
+                    summary = initial,
+                    snapshot = { service.freshSnapshot() },
+                    clickAll = { service.clickAt(it.centerX, it.centerY) },
+                    scrollDown = {
+                        val height = service.screenHeightPx()
+                        val region = Rect(0, height / 3, service.screenWidthPx(), height * 94 / 100)
+                        emit(CollectionState.READING_DETAIL, "当前屏电桩已读取，向下滑动继续读取", 0, initial.stationName)
+                        service.scrollWithin(region, height * 30 / 100)
+                    },
+                    waitForUi = { delay(it) },
+                    checkStop = { checkStop() },
+                    onAllClick = { attempt ->
+                        emit(CollectionState.READING_DETAIL, "电桩详情先点击全部（$attempt/3），等待列表加载", 0, initial.stationName)
+                    },
+                    onRead = { current ->
+                        emit(CollectionState.READING_DETAIL, "读取电桩详情 ${current.piles.size}/${current.expectedTotal.takeIf { it > 0 } ?: "?"}", 0, initial.stationName)
+                    },
+                ) ?: throw IllegalStateException("电桩详情未能切换全部或列表未加载，本次任务转高德: ${initial.stationName}")
+                expected = parsed.expectedTotal
+                piles = BaiduChargingPileParser.merge(piles, parsed.piles)
             } finally {
                 var closed = false
                 for (back in 0..1) {
@@ -2371,7 +2366,7 @@ class CollectionEngine(
                 }
                 check(closed) { "电桩详情未能关闭，本次任务结束" }
             }
-            if (com.tigercode.evcollector.core.engine.PileDetailsPolicy.isComplete(expected, piles)) break
+            if (expected > 0 && piles.size == expected) break
         }
         val complete = entered && com.tigercode.evcollector.core.engine.PileDetailsPolicy.isComplete(expected, piles)
         AppPreferences.appendLog(context, "名单外电桩详情: entered=$entered complete=$complete count=${piles.size}/$expected")

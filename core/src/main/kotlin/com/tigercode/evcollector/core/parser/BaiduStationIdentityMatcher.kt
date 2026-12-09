@@ -3,6 +3,7 @@ package com.tigercode.evcollector.core.parser
 /** Compare changed charging descriptions while preserving the complete brand and site identity. */
 object BaiduStationIdentityMatcher {
     private data class Identity(val head: String, val brand: String, val site: String)
+    private data class NameParts(val head: String, val qualifier: String)
 
     private val stationSuffixes = listOf("充电站", "充电桩", "超充站", "快充站")
     private val trailingDescriptors = listOf("重卡", "兆瓦", "液冷")
@@ -10,6 +11,21 @@ object BaiduStationIdentityMatcher {
         "充电站", "汽车充电站", "超级充电站", "新能源充电站", "重卡充电站",
         "重卡超充站", "超充站", "快充站", "充电桩", "充电",
     ).map(StationNameNormalizer::normalize).toSet()
+
+    /** Baidu may swap a full site name and its charging-brand qualifier. */
+    fun matchesReversedBrandWrapper(taskName: String, actualName: String): Boolean {
+        val task = wrappedNameParts(taskName) ?: return false
+        val actual = wrappedNameParts(actualName) ?: return false
+        // Compare both complete components. Never match a shared brand or partial site alone.
+        if (task.head != actual.qualifier || task.qualifier != actual.head) return false
+
+        fun siteAndBrand(site: String, brand: String): Boolean {
+            if (site.length < 4 || site in genericSites || brand in genericSites) return false
+            val suffix = stationSuffixes.firstOrNull(brand::endsWith) ?: return false
+            return brand.removeSuffix(suffix).length >= 2
+        }
+        return siteAndBrand(task.head, task.qualifier) || siteAndBrand(actual.head, actual.qualifier)
+    }
 
     fun matchesDescriptorVariant(taskName: String, actualName: String): Boolean {
         val task = identity(taskName) ?: return false
@@ -115,7 +131,7 @@ object BaiduStationIdentityMatcher {
         ).containsMatchIn(address)
     }
 
-    private fun identity(name: String, allowNewEnergyDescriptor: Boolean = false): Identity? {
+    private fun wrappedNameParts(name: String): NameParts? {
         if (listOf("...", "…", "⋯", "．．．").any { it in name }) return null
         val raw = name.trim().replace('（', '(').replace('）', ')')
         val open = raw.indexOf('(')
@@ -130,9 +146,17 @@ object BaiduStationIdentityMatcher {
             if (depth < 0 || (depth == 0 && index != raw.lastIndex)) return null
         }
         if (depth != 0) return null
-        val site = StationNameNormalizer.normalize(raw.substring(open + 1, raw.lastIndex))
+        return NameParts(
+            head = StationNameNormalizer.normalize(raw.substring(0, open)),
+            qualifier = StationNameNormalizer.normalize(raw.substring(open + 1, raw.lastIndex)),
+        )
+    }
+
+    private fun identity(name: String, allowNewEnergyDescriptor: Boolean = false): Identity? {
+        val parts = wrappedNameParts(name) ?: return null
+        val head = parts.head
+        val site = parts.qualifier
         if (site.length < 4 || site in genericSites) return null
-        val head = StationNameNormalizer.normalize(raw.substring(0, open))
         val suffix = stationSuffixes.firstOrNull(head::endsWith) ?: return null
         var brand = head.removeSuffix(suffix)
         while (true) {

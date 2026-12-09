@@ -1110,6 +1110,15 @@ class CollectionEngine(
         data class DirectDetail(val snapshot: NodeSnapshot) : SearchDestination
     }
 
+    /** Open a matching result on the current page without claiming or saving a task. */
+    internal suspend fun openMatchingSearchResult(
+        service: ChargingAccessibilityService,
+        stationName: String,
+    ): NodeSnapshot? {
+        val destination = waitForResult(service, stationName) ?: return null
+        return openSearchDestination(service, stationName, destination)
+    }
+
     private suspend fun openSearchDestination(
         service: ChargingAccessibilityService,
         stationName: String,
@@ -1881,6 +1890,8 @@ class CollectionEngine(
                     (cityPrefixedIdentityMatches(targetIdentity, candidateIdentity, locationText) ||
                         addressSupportedIdentityMatches(targetIdentity, candidateIdentity, locationText))
                 when {
+                    BaiduStationIdentityMatcher.matchesReversedBrandWrapper(stationName, label) ->
+                        680 + minOf(target.length, value.length)
                     genericWrapperSpecificMatches(stationName, label) -> 675 + targetCore.length
                     repeatedChargingBrandMatches(stationName, label) ->
                         655 + minOf(targetCore.length, candidateCore.length)

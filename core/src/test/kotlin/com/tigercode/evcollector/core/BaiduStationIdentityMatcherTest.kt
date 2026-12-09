@@ -10,6 +10,69 @@ class BaiduStationIdentityMatcherTest {
     private val actual = "畅行兆瓦液冷超级充电站(106国道岗李店街北路东站)"
 
     @Test
+    fun acceptsReversedBrandAndCompleteSiteFromShengkunPhoneScreen() {
+        val task = "河南晟坤重卡快充1站(金冠智充汽车充电站)"
+        val actual = "金冠智充充电站(河南晟坤重卡快充1站)"
+        assertTrue(BaiduStationIdentityMatcher.matchesReversedBrandWrapper(task, actual))
+        assertTrue(BaiduStationIdentityMatcher.matchesReversedBrandWrapper(actual, task))
+        assertTrue(BaiduStationIdentityMatcher.matchesReversedBrandWrapper(
+            task, actual.replace('(', '（').replace(')', '）'),
+        ))
+    }
+
+    @Test
+    fun reversedWrapperRejectsOtherVisibleJinguanStations() {
+        val task = "河南晟坤重卡快充1站(金冠智充汽车充电站)"
+        for (site in listOf(
+            "公铁港重卡快速充电站", "德平南门重卡超级快充电站(24把枪)",
+            "聚鑫重卡充电站", "乾丰新能源重卡充电站", "鑫淼汽车快充站",
+            "平顶山众之城集中式快速充电站有限公司",
+        )) assertFalse(site, BaiduStationIdentityMatcher.matchesReversedBrandWrapper(task, "金冠智充充电站($site)"))
+    }
+
+    @Test
+    fun reversedWrapperPreservesFullSiteNumbersPowerDirectionsAndPhase() {
+        val task = "河南晟坤重卡快充1站(金冠智充汽车充电站)"
+        for (site in listOf(
+            "河南晟坤重卡快充2站", "河南晟坤重卡快充站", "晟坤重卡快充1站",
+            "河南晟坤快充1站", "河南晟坤重卡快充1站东", "河南晟坤重卡快充1站一期",
+            "河南晟坤重卡快充1站400kW", "河南晟坤重卡快充1站(南门)",
+        )) assertFalse(site, BaiduStationIdentityMatcher.matchesReversedBrandWrapper(task, "金冠智充充电站($site)"))
+        assertFalse(BaiduStationIdentityMatcher.matchesReversedBrandWrapper(
+            task.replace("1站", "1站240kW"), "金冠智充充电站(河南晟坤重卡快充1站400kW)",
+        ))
+    }
+
+    @Test
+    fun reversedWrapperRequiresTheSameCompleteBrand() {
+        val task = "河南晟坤重卡快充1站(金冠智充汽车充电站)"
+        for (brand in listOf("金冠", "金冠智充新能源", "金冠智充400kW", "京冠智充")) {
+            assertFalse(brand, BaiduStationIdentityMatcher.matchesReversedBrandWrapper(
+                task, "${brand}充电站(河南晟坤重卡快充1站)",
+            ))
+        }
+    }
+
+    @Test
+    fun reversedWrapperRejectsGenericOrIncompleteTitles() {
+        val task = "河南晟坤重卡快充1站(金冠智充汽车充电站)"
+        val actual = "金冠智充充电站(河南晟坤重卡快充1站)"
+        for (candidate in listOf(
+            actual.dropLast(1), actual + "2号", actual + "(北门)",
+            actual.replace("快充1站", "快充…"), actual.replace("1站", "1站..."),
+        )) assertFalse(candidate, BaiduStationIdentityMatcher.matchesReversedBrandWrapper(task, candidate))
+        for (site in listOf("充电站", "汽车充电站", "重卡充电站", "新能源充电站", "东站")) {
+            assertFalse(site, BaiduStationIdentityMatcher.matchesReversedBrandWrapper(
+                "$site(金冠智充充电站)", "金冠智充充电站($site)",
+            ))
+        }
+        assertFalse(BaiduStationIdentityMatcher.matchesReversedBrandWrapper(
+            "河南晟坤重卡快充1站(汽车充电站)", "汽车充电站(河南晟坤重卡快充1站)",
+        ))
+        assertFalse(BaiduStationIdentityMatcher.matchesReversedBrandWrapper(task, task))
+    }
+
+    @Test
     fun acceptsChangedChargingDescriptorsForSameBrandAndFullSite() {
         assertTrue(BaiduStationIdentityMatcher.matchesDescriptorVariant(task, actual))
         assertTrue(BaiduStationIdentityMatcher.matchesDescriptorVariant(actual, task))

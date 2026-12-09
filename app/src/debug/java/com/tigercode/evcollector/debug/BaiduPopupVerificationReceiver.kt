@@ -32,9 +32,10 @@ class BaiduPopupVerificationReceiver : BroadcastReceiver() {
     }
 
     override fun onReceive(context: Context, intent: Intent) {
+        val verifySearch = intent.action == "com.tigercode.bdcollector.VERIFY_SEARCH_RESULT"
         val verifyPiles = intent.action == "com.tigercode.bdcollector.VERIFY_PILE_LIST"
         val verifyPrice = intent.action == "com.tigercode.bdcollector.VERIFY_PRICE_LOOKUP"
-        if (!BuildConfig.DEBUG || (!verifyPiles && !verifyPrice && intent.action != "com.tigercode.bdcollector.VERIFY_POPUP_CLOSE")) return
+        if (!BuildConfig.DEBUG || (!verifySearch && !verifyPiles && !verifyPrice && intent.action != "com.tigercode.bdcollector.VERIFY_POPUP_CLOSE")) return
         if (!busy.compareAndSet(false, true)) return
         val pending = goAsync()
         scope.launch {
@@ -45,6 +46,20 @@ class BaiduPopupVerificationReceiver : BroadcastReceiver() {
                 Log.i("BaiduPopupTest", "SCREEN ${service.screenWidthPx()}x${service.screenHeightPx()} root=${before.bounds}")
                 if (intent.getBooleanExtra("dump_snapshot", false)) {
                     context.filesDir.resolve("baidu-popup-verification-before.json").writeText(com.google.gson.Gson().toJson(before))
+                }
+                if (verifySearch) {
+                    val stationName = checkNotNull(intent.getStringExtra("station_name")) { "Station name is required" }
+                    check(stationName.length in 4..200) { "Invalid station name" }
+                    val engine = CollectionEngine(context, CollectorRepository(context)) { 0 }
+                    val detail = checkNotNull(withTimeout(30_000L) {
+                        engine.openMatchingSearchResult(service, stationName)
+                    }) { "No matching result opened a confirmed detail page" }
+                    if (intent.getBooleanExtra("dump_snapshot", false)) {
+                        context.filesDir.resolve("baidu-search-verification-after.json")
+                            .writeText(com.google.gson.Gson().toJson(detail))
+                    }
+                    Log.i("BaiduSearchTest", "PASS production result matching and click opened detail for $stationName; no task claimed, saved or uploaded")
+                    return@launch
                 }
                 if (verifyPiles) {
                     var swipes = 0

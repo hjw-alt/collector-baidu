@@ -1,5 +1,6 @@
 package com.tigercode.evcollector.recovery
 
+import com.tigercode.evcollector.accessibility.BaiduPromotionDetector
 import com.tigercode.evcollector.core.model.NodeSnapshot
 import com.tigercode.evcollector.core.model.PageKind
 import com.tigercode.evcollector.core.parser.BaiduCouponSheetDetector
@@ -89,7 +90,7 @@ internal object BaiduAiRecoveryPolicy {
                 "领券优惠" in joined || "充电券包" in joined) add("PROMOTION")
             if ("正在加载" in joined || "正在检索" in joined || "加载中" in joined) add("LOADING")
             if (listOf("网络异常", "加载失败", "请求失败", "网络连接失败", "网络错误", "网络不给力").any { it in joined }) add("LOAD_ERROR")
-            if ("版本更新" in joined || "立即更新" in joined) add("UPDATE_POPUP")
+            if ("版本更新" in joined || "立即更新" in joined || BaiduPromotionDetector.isUpdateDialogVisible(root)) add("UPDATE_POPUP")
             if ("地点名称" in joined && "取消" in labels) add("PLACE_NAME_POPUP")
             if ("没有找到相关结果" in joined || "暂无结果" in joined || "换个搜索词" in joined) add("EMPTY_RESULTS")
         }
@@ -143,7 +144,7 @@ internal object BaiduAiRecoveryPolicy {
         val labels = labels(root)
         val joined = labels.joinToString("")
         // A plain × also appears on inline home banners; don't mistake it for a modal.
-        return isProtected(root, labels, joined) || labels.any { it in promoLabels || it == "关闭弹窗" || it == "关闭弹层" } ||
+        return isProtected(root, labels, joined) || BaiduPromotionDetector.isUpdateDialogVisible(root) || labels.any { it in promoLabels || it == "关闭弹窗" || it == "关闭弹层" } ||
             "广告剩余" in joined || "开屏广告" in joined || "版本更新" in joined || "立即更新" in joined ||
             ("地点名称" in joined && "取消" in labels) || BaiduCouponSheetDetector.isVisible(root) || hasNodeDialog(root)
     }
@@ -159,13 +160,18 @@ internal object BaiduAiRecoveryPolicy {
         expected.windowId == fresh.windowId && !isProtected(fresh.snapshot) && !isHome(fresh.snapshot) &&
             (action == RecoveryAction.BACK || expected == fresh)
 
-    fun closeTarget(root: NodeSnapshot): NodeSnapshot? = nodes(root).filter { node ->
-        node.enabled && node.clickable && node.bounds.isValid &&
-            node.bounds.left >= root.bounds.left && node.bounds.top >= root.bounds.top &&
-            node.bounds.right <= root.bounds.right && node.bounds.bottom <= root.bounds.bottom &&
-            node.bounds.width <= root.bounds.width / 3 && node.bounds.height <= root.bounds.height / 4 &&
-            listOf(node.text, node.contentDescription).any { it.trim().lowercase() in closeLabels }
-    }.singleOrNull()
+    fun closeTarget(root: NodeSnapshot): NodeSnapshot? {
+        if (BaiduPromotionDetector.isUpdateDialogVisible(root)) {
+            return BaiduPromotionDetector.nativeUpdateCloseNode(root, root.bounds.right, root.bounds.bottom)
+        }
+        return nodes(root).filter { node ->
+            node.enabled && node.clickable && node.bounds.isValid &&
+                node.bounds.left >= root.bounds.left && node.bounds.top >= root.bounds.top &&
+                node.bounds.right <= root.bounds.right && node.bounds.bottom <= root.bounds.bottom &&
+                node.bounds.width <= root.bounds.width / 3 && node.bounds.height <= root.bounds.height / 4 &&
+                listOf(node.text, node.contentDescription).any { it.trim().lowercase() in closeLabels }
+        }.singleOrNull()
+    }
 
     private fun nodes(root: NodeSnapshot): Sequence<NodeSnapshot> = sequence {
         yield(root)

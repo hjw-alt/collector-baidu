@@ -378,7 +378,7 @@ class CollectionEngine(
             AppPreferences.appendLog(context,
                 "检测到百度弹窗：${target.evidence}；点击关闭（${attempt + 1}/2），位置=${target.bounds}")
             // Revalidate the exact close control immediately before the single action.
-            snapshot = service.closeBaiduPromotionOnce(target) {
+            snapshot = service.closeBaiduPromotionOnce(target, preferGesture = attempt > 0) {
                 settleUi("关闭百度弹窗", 900L)
                 checkStop()
             }
@@ -427,12 +427,18 @@ class CollectionEngine(
         stationName: String, address: String, dailyTariff: DailyTariffCache?, canRecover: () -> Boolean,
         requirePileDetails: Boolean = false,
     ): StationDetail {
-        if (requirePileDetails) return collectDetail(stationName, address, null, requirePileDetails = true)
         recoveryWatchdogEnabled = DeepSeekKeyStore.isConfigured(context)
         try {
             return runBaiduAiFallback(
-                collect = { collectDetailWithStandardRecovery(stationName, address, dailyTariff) },
-                recover = { recoveryWatchdogEnabled && tryAiRecovery(it, stationName, canRecover) },
+                collect = { collectDetailWithStandardRecovery(stationName, address,
+                    if (requirePileDetails) null else dailyTariff, requirePileDetails) },
+                recover = { cause ->
+                    if (recoveryWatchdogEnabled) tryAiRecovery(cause, stationName, canRecover)
+                    else {
+                        AppPreferences.appendLog(context, "DeepSeek 未调用：异常=$cause，未启用模型恢复或未配置 Key")
+                        false
+                    }
+                },
             )
         } finally {
             recoveryWatchdogEnabled = false
@@ -442,13 +448,20 @@ class CollectionEngine(
     private suspend fun tryAiRecovery(cause: RecoveryCause, stationName: String, canRecover: () -> Boolean): Boolean {
         currentCoroutineContext().ensureActive()
         checkStop()
-        if (!running || !canRecover() || ShizukuMapController.isBusy) return false
-        val service = ChargingAccessibilityService.current() ?: return false
-        val scene = service.readAiRecoveryScene() ?: return false
-        val initialEvidence = BaiduAiRecoveryPolicy.evidence(scene.snapshot, recoveryStage, cause) ?: return false
-        val key = withContext(Dispatchers.IO) { DeepSeekKeyStore.read(context) } ?: return false
+        fun skipped(reason: String): Boolean {
+            AppPreferences.appendLog(context, "DeepSeek 未调用：阶段=$recoveryStage，异常=$cause，原因=$reason")
+            return false
+        }
+        if (!running || !canRecover()) return skipped("当前任务已停止或调度不允许恢复")
+        if (ShizukuMapController.isBusy) return skipped("Shizuku 正在执行地图控制")
+        val service = ChargingAccessibilityService.current() ?: return skipped("无障碍服务未连接")
+        val scene = service.readAiRecoveryScene() ?: return skipped("暂未读到可安全操作的百度前台窗口，请检查锁屏或其他遮挡窗口")
+        val initialEvidence = BaiduAiRecoveryPolicy.evidence(scene.snapshot, recoveryStage, cause)
+            ?: return skipped("页面需要人工验证、登录授权，或没有可恢复的异常证据")
+        val key = withContext(Dispatchers.IO) { DeepSeekKeyStore.read(context) } ?: return skipped("Key 未配置或无法读取")
         checkStop()
-        if (!canRecover() || ShizukuMapController.isBusy || !aiRecoveryRate.tryAcquire(SystemClock.elapsedRealtime())) return false
+        if (!canRecover() || ShizukuMapController.isBusy) return skipped("调用前任务状态已变化")
+        if (!aiRecoveryRate.tryAcquire(SystemClock.elapsedRealtime())) return skipped("处于模型恢复调用冷却期")
         var appliedActions = 0
         var actionRejected = false
         var outcome = RecoveryOutcome.NEEDS_REVIEW
@@ -598,12 +611,14 @@ class CollectionEngine(
         recoveryWatchdog?.markProgress(marker, SystemClock.elapsedRealtime())
     }
 
-    private suspend fun collectDetailWithStandardRecovery(stationName: String, address: String, dailyTariff: DailyTariffCache?): StationDetail {
+    private suspend fun collectDetailWithStandardRecovery(
+        stationName: String, address: String, dailyTariff: DailyTariffCache?, requirePileDetails: Boolean,
+    ): StationDetail {
         var recoveries = 0
         while (true) {
             checkStop()
             try {
-                return collectDetail(stationName, address, dailyTariff)
+                return collectDetail(stationName, address, dailyTariff, requirePileDetails)
             } catch (error: BaiduFeedbackPageException) {
                 if (recoveries >= 1) {
                     throw IllegalStateException("百度地图异常反馈页重开后再次出现，本任务停止自动恢复", error)
@@ -694,7 +709,9 @@ class CollectionEngine(
 
         // 4. 解析详情
         var detail = runRecoveryStage(RecoveryStage.READ_DETAIL) { readBaiduDetail(service, stationName, address, detailSnapshot) }
-        if (requirePileDetails) detail = collectBaiduPileDetails(service, detail)
+        if (requirePileDetails) detail = runRecoveryStage(RecoveryStage.READ_DETAIL) {
+            collectBaiduPileDetails(service, detail)
+        }
         var resultPeriods: List<PricePeriod> = emptyList()
         var priceReadAt = 0L
 
@@ -770,6 +787,7 @@ class CollectionEngine(
         if (service.isAmapForeground()) {
             recoverBaiduIfNeeded(service)
             settleUi("读取百度地图页面")
+            collectionSnapshot(service)
             return
         }
         emit(CollectionState.OPENING_AMAP, "正在打开百度地图")
@@ -780,6 +798,7 @@ class CollectionEngine(
             settleUi("再次打开百度地图", 2_000L)
         }
         recoverBaiduIfNeeded(service)
+        collectionSnapshot(service)
     }
 
     /** Only the Baidu startup recovery notice may authorize this confirmation. */
@@ -1047,13 +1066,13 @@ class CollectionEngine(
         repeat(5) {
             checkStop()
             if (recoverBaiduIfNeeded(service)) return@repeat
-            // Do not click again when the real input page is already open.
-            if (service.searchInputState() != null) return true
+            // Dismiss overlays before accepting any editable input on the background page.
             val snapshot = collectionSnapshot(service)
             if (snapshot == null) {
                 delay(300L)
                 return@repeat
             }
+            if (service.searchInputState() != null) return true
             val texts = collectTexts(snapshot)
             val onDetail = texts.any { it.contains("查看价格详情") || it.contains("地点详情") }
             val onPriceSheet = texts.any { it.trim() == "价格详情" }
@@ -2324,7 +2343,7 @@ class CollectionEngine(
         val visitedTypes = mutableSetOf<String>()
         for (category in 0..2) {
             checkStop()
-            val station = service.freshSnapshot() ?: break
+            val station = collectionSnapshot(service) ?: break
             val card = BaiduChargingPileParser.cards(station).firstOrNull {
                 it.type !in visitedTypes && (it.total.toIntOrNull() ?: 0) > 0
             } ?: break
@@ -2334,7 +2353,7 @@ class CollectionEngine(
             val deadline = System.currentTimeMillis() + 8_000L
             while (System.currentTimeMillis() < deadline) {
                 checkStop()
-                page = service.freshSnapshot()?.takeIf { BaiduChargingPileParser.isPilePage(it) }
+                page = collectionSnapshot(service)?.takeIf { BaiduChargingPileParser.isPilePage(it) }
                 if (page != null) break
                 delay(400L)
             }
@@ -2342,10 +2361,11 @@ class CollectionEngine(
                 throw IllegalStateException("点击电桩卡片后未确认列表，本次任务转高德: ${initial.stationName}")
             }
             entered = true
+            var preserveRecoveryScene = false
             try {
                 val parsed = readBaiduPileList(
                     summary = initial,
-                    snapshot = { service.freshSnapshot() },
+                    snapshot = { collectionSnapshot(service) },
                     clickAll = { service.clickAt(it.centerX, it.centerY) },
                     scrollDown = {
                         val height = service.screenHeightPx()
@@ -2359,23 +2379,33 @@ class CollectionEngine(
                         emit(CollectionState.READING_DETAIL, "电桩详情先点击全部（$attempt/3），等待列表加载", 0, initial.stationName)
                     },
                     onRead = { current ->
+                        markRecoveryProgress("pile-ids:" + current.piles.map { it.deviceId }.sorted().joinToString(","))
                         emit(CollectionState.READING_DETAIL, "读取电桩详情 ${current.piles.size}/${current.expectedTotal.takeIf { it > 0 } ?: "?"}", 0, initial.stationName)
                     },
                 ) ?: throw IllegalStateException("电桩详情未能切换全部或列表未加载，本次任务转高德: ${initial.stationName}")
                 expected = parsed.expectedTotal
                 piles = BaiduChargingPileParser.merge(piles, parsed.piles)
+            } catch (error: Exception) {
+                // Leave a blocked/cancelled page intact so recovery observes the actual failure.
+                preserveRecoveryScene = error is BaiduUiBlockedException || error is BaiduAiRecoveryPausedException ||
+                    error is CancellationException || error is StopRequestedException
+                throw error
             } finally {
-                var closed = false
-                for (back in 0..1) {
-                    service.globalBack()
-                    delay(900L)
-                    val fresh = service.freshSnapshot()
-                    if (fresh != null && !BaiduChargingPileParser.isPilePage(fresh)) {
-                        closed = true
-                        break
+                if (!preserveRecoveryScene) {
+                    var closed = false
+                    for (back in 0..1) {
+                        checkStop()
+                        collectionSnapshot(service)
+                        service.globalBack()
+                        delay(900L)
+                        val fresh = collectionSnapshot(service)
+                        if (fresh != null && !BaiduChargingPileParser.isPilePage(fresh)) {
+                            closed = true
+                            break
+                        }
                     }
+                    if (!closed) throw BaiduUiBlockedException(RecoveryCause.UNEXPECTED_PAGE, "电桩详情未能关闭，需要恢复页面")
                 }
-                check(closed) { "电桩详情未能关闭，本次任务结束" }
             }
             if (expected > 0 && piles.size == expected) break
         }

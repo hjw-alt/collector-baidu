@@ -7,7 +7,7 @@ import com.tigercode.evcollector.core.parser.BaiduChargingPileParser
 
 /** The native title appears before the WebView tabs. Never read the default type filter. */
 internal suspend fun prepareBaiduPileListForReading(
-    snapshot: () -> NodeSnapshot?,
+    snapshot: suspend () -> NodeSnapshot?,
     clickAll: (Rect) -> Boolean,
     waitForUi: suspend (Long) -> Unit,
     checkStop: () -> Unit = {},

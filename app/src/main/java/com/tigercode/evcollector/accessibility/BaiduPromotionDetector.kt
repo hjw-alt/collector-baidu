@@ -12,7 +12,7 @@ import kotlin.math.sin
 
 /** Only recognised Baidu dialogs, detail sheets and coupon promotions qualify. */
 internal object BaiduPromotionDetector {
-    enum class CloseAction { TAP_BOUNDS, DISMISS_PLACE_NAME_OUTSIDE, CANCEL_PLACE_NAME, CLOSE_IMAGE_CARD }
+    enum class CloseAction { TAP_BOUNDS, CLOSE_NATIVE_UPDATE, DISMISS_PLACE_NAME_OUTSIDE, CANCEL_PLACE_NAME, CLOSE_IMAGE_CARD }
     data class CloseTarget(
         val bounds: Rect,
         val evidence: String,
@@ -53,6 +53,20 @@ internal object BaiduPromotionDetector {
 
     fun isUpdateDialogVisible(snapshot: NodeSnapshot): Boolean = updatePanel(snapshot) != null
 
+    /** Shared by local dismissal and AI fallback; an anonymous X needs the complete update dialog. */
+    fun nativeUpdateCloseNode(snapshot: NodeSnapshot, width: Int, height: Int): NodeSnapshot? {
+        val panel = updatePanel(snapshot) ?: return null
+        return descendants(panel).filter { node ->
+            val b = node.bounds
+            node.viewId == UPDATE_CANCEL && node.enabled && node.visibleToUser && node.clickable && b.isValid &&
+                b.left >= 0 && b.top >= 0 && b.right <= width && b.bottom <= height &&
+                b.left >= panel.bounds.left && b.top >= panel.bounds.top &&
+                b.right <= panel.bounds.right && b.bottom <= panel.bounds.bottom &&
+                b.width in 16..(width * 0.20).toInt() && b.height in 16..(width * 0.20).toInt() &&
+                abs(b.width - b.height) <= maxOf(b.width, b.height) * 0.35
+        }.singleOrNull()
+    }
+
     fun fromNodes(snapshot: NodeSnapshot, width: Int, height: Int): CloseTarget? =
         observeNodes(snapshot, width, height).target
 
@@ -64,19 +78,10 @@ internal object BaiduPromotionDetector {
 
     private fun nativeDialogTarget(snapshot: NodeSnapshot, width: Int, height: Int, updatePanel: NodeSnapshot?): CloseTarget? {
         if (updatePanel != null) {
-            val closes = descendants(updatePanel).filter { node ->
-                val b = node.bounds
-                val panel = updatePanel.bounds
-                node.viewId == UPDATE_CANCEL && node.enabled && node.clickable && b.isValid &&
-                    b.left >= 0 && b.top >= 0 && b.right <= width && b.bottom <= height &&
-                    b.left >= panel.left && b.top >= panel.top &&
-                    b.right <= panel.right && b.bottom <= panel.bottom &&
-                    b.width in 16..(width * 0.20).toInt() && b.height in 16..(width * 0.20).toInt() &&
-                    abs(b.width - b.height) <= maxOf(b.width, b.height) * 0.35
-            }
             // Never fall through to visual/coupon heuristics inside a native update dialog.
-            return closes.singleOrNull()?.let {
-                CloseTarget(it.bounds, "百度版本更新弹窗 cancel_update 关闭控件", visual = false)
+            return nativeUpdateCloseNode(snapshot, width, height)?.let {
+                CloseTarget(it.bounds, "百度版本更新弹窗 cancel_update 关闭控件", visual = false,
+                    action = CloseAction.CLOSE_NATIVE_UPDATE)
             }
         }
         if (BaiduPlaceNameSheetDetector.isVisible(snapshot, width, height)) {

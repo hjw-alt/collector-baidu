@@ -43,6 +43,8 @@ import com.tigercode.evcollector.core.parser.PageAssessor
 import com.tigercode.evcollector.recovery.AiRecoveryScene
 import com.tigercode.evcollector.recovery.BaiduAiRecoveryPolicy
 import com.tigercode.evcollector.recovery.RecoveryAction
+import com.tigercode.evcollector.recovery.RecoveryCause
+import com.tigercode.evcollector.recovery.BaiduUiBlockedException
 
 class ChargingAccessibilityService : AccessibilityService() {
     private val commandScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
@@ -384,34 +386,57 @@ class ChargingAccessibilityService : AccessibilityService() {
     /** The collector and local debug verification use the same single-close action. */
     internal suspend fun closeBaiduPromotionOnce(
         target: BaiduPromotionDetector.CloseTarget,
+        preferGesture: Boolean = false,
         settle: suspend () -> Unit,
     ): NodeSnapshot {
-        val current = freshSnapshot() ?: throw IllegalStateException("关闭百度弹窗前无法读取页面")
+        val current = freshSnapshot() ?: throw BaiduUiBlockedException(RecoveryCause.POPUP, "关闭百度弹窗前无法读取页面")
         val liveTarget = observeBaiduPromotion(current, inspectImage = target.visual).target
         if (target.action == BaiduPromotionDetector.CloseAction.CLOSE_IMAGE_CARD && liveTarget != target) return current
         if (liveTarget == null) {
             if (BaiduPromotionDetector.isUpdateDialogVisible(current)) {
-                throw IllegalStateException("百度版本更新弹窗仍在，但关闭按钮不可用")
+                throw BaiduUiBlockedException(RecoveryCause.POPUP, "百度版本更新弹窗仍在，但关闭按钮不可用")
             }
             if (isBaiduPlaceNameSheetVisible(current)) {
-                throw IllegalStateException("地点信息菜单仍在，但安全关闭位置不可用，停止操作背景页面")
+                throw BaiduUiBlockedException(RecoveryCause.POPUP, "地点信息菜单仍在，但安全关闭位置不可用，停止操作背景页面")
             }
-            if (target.visual) throw IllegalStateException("暂时无法重新定位百度广告关闭按钮")
+            if (target.visual) throw BaiduUiBlockedException(RecoveryCause.POPUP, "暂时无法重新定位百度广告关闭按钮")
             return current
         }
         Log.i("BaiduPopupClose", "关闭目标=${liveTarget.evidence} bounds=${liveTarget.bounds}")
         val clicked = when (liveTarget.action) {
+            BaiduPromotionDetector.CloseAction.CLOSE_NATIVE_UPDATE -> clickBaiduUpdateClose(liveTarget, preferGesture)
             BaiduPromotionDetector.CloseAction.DISMISS_PLACE_NAME_OUTSIDE -> clickBaiduPlaceNameOutside()
             BaiduPromotionDetector.CloseAction.CANCEL_PLACE_NAME -> clickBaiduPlaceNameCancel()
             BaiduPromotionDetector.CloseAction.TAP_BOUNDS, BaiduPromotionDetector.CloseAction.CLOSE_IMAGE_CARD -> liveTarget.bounds.isValid &&
                 clickAt(liveTarget.bounds.centerX, liveTarget.bounds.centerY)
         }
         if (!clicked) {
-            throw IllegalStateException("百度弹窗关闭点击未执行，保留任务失败原因")
+            throw BaiduUiBlockedException(RecoveryCause.POPUP, "百度弹窗关闭点击未执行，保留任务失败原因")
         }
         settle()
-        return freshSnapshot() ?: throw IllegalStateException("关闭百度弹窗后暂时无法读取页面")
+        return freshSnapshot() ?: throw BaiduUiBlockedException(RecoveryCause.POPUP, "关闭百度弹窗后暂时无法读取页面")
     }
+
+    private fun clickBaiduUpdateClose(target: BaiduPromotionDetector.CloseTarget, preferGesture: Boolean): Boolean =
+        withAiRecoveryRoot { root ->
+            val snapshot = NodeSnapshotReader.toSnapshot(root)
+            if (BaiduPromotionDetector.fromNodes(snapshot, screenWidthPx(), screenHeightPx()) != target) {
+                return@withAiRecoveryRoot false
+            }
+            val node = BaiduPromotionDetector.nativeUpdateCloseNode(snapshot, screenWidthPx(), screenHeightPx())
+                ?: return@withAiRecoveryRoot false
+            val scene = AiRecoveryScene(root.windowId, snapshot)
+            if (!preferGesture && clickAiRecoveryNode(root, scene, node) { true }) {
+                Log.i("BaiduPopupClose", "升级弹窗：已执行原生关闭按钮 ACTION_CLICK，等待读回确认")
+                true
+            } else {
+                // A successful ACTION_CLICK may still have no visible effect; the second pass uses a gesture.
+                withAiRecoveryRoot { active ->
+                    active.windowId == scene.windowId && NodeSnapshotReader.toSnapshot(active) == snapshot &&
+                        clickAt(node.bounds.centerX, node.bounds.centerY)
+                } ?: false
+            }
+        } ?: false
 
     private suspend fun captureBaiduScreen(): Bitmap? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null

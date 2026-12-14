@@ -2,6 +2,10 @@ package com.tigercode.evcollector.accessibility
 
 import com.tigercode.evcollector.core.model.NodeSnapshot
 import com.tigercode.evcollector.core.model.Rect
+import com.tigercode.evcollector.recovery.BaiduAiRecoveryPolicy
+import com.tigercode.evcollector.recovery.RecoveryCause
+import com.tigercode.evcollector.recovery.RecoveryDecision
+import com.tigercode.evcollector.recovery.RecoveryStage
 import org.junit.Assert.*
 import org.junit.Test
 import org.w3c.dom.Element
@@ -41,7 +45,37 @@ class BaiduPromotionDetectorTest {
         assertNotNull("The visible update popup must have a close target", target)
         assertEquals(closeBounds, target!!.bounds)
         assertFalse(target.visual)
+        assertEquals(BaiduPromotionDetector.CloseAction.CLOSE_NATIVE_UPDATE, target.action)
         assertNotEquals(Rect(228, 1487, 852, 1592), target.bounds)
+    }
+
+    @Test fun nativeUpdateAnonymousCloseIsAlsoAvailableToAiFallback() {
+        val page = fixture()
+        val close = checkNotNull(BaiduAiRecoveryPolicy.closeTarget(page))
+        assertEquals("", close.text)
+        assertEquals("", close.contentDescription)
+        assertEquals(closeId, close.viewId)
+        assertEquals(closeBounds, close.bounds)
+        val evidence = checkNotNull(BaiduAiRecoveryPolicy.evidence(page, RecoveryStage.OPEN_MAP, RecoveryCause.POPUP))
+        assertTrue("UPDATE_POPUP" in evidence.signals)
+        assertTrue(RecoveryDecision.PAUSE_AND_CLOSE_OVERLAY in evidence.allowedActions)
+    }
+
+    @Test fun updateFallbackNeverOffersInstallWhenCloseIsMissingAmbiguousOrDisabled() {
+        val variants = listOf(
+            map(fixture()) { if (it.viewId == closeId) it.copy(viewId = "") else it },
+            map(fixture()) { if (it.viewId == closeId) it.copy(enabled = false) else it },
+            map(fixture()) { if (it.viewId == closeId) it.copy(visibleToUser = false) else it },
+            map(fixture()) { if (it.viewId == "com.baidu.BaiduMap:id/customPanel") it.copy(children = it.children +
+                NodeSnapshot(viewId = closeId, clickable = true, bounds = closeBounds)) else it },
+        )
+        for (page in variants) {
+            assertTrue(BaiduPromotionDetector.isUpdateDialogVisible(page))
+            assertNull(BaiduAiRecoveryPolicy.closeTarget(page))
+            val evidence = checkNotNull(BaiduAiRecoveryPolicy.evidence(page, RecoveryStage.OPEN_MAP, RecoveryCause.POPUP))
+            assertFalse(RecoveryDecision.PAUSE_AND_CLOSE_OVERLAY in evidence.allowedActions)
+            assertTrue(RecoveryDecision.PAUSE_AND_BACK in evidence.allowedActions)
+        }
     }
 
     @Test fun cancelIdAloneCannotQualifyUnrelatedPage() {

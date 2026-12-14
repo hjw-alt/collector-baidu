@@ -9,7 +9,7 @@ import com.tigercode.evcollector.core.parser.BaiduChargingPileParser
 /** Read and merge a settled screen before scrolling; an already enumerated list needs no swipe. */
 internal suspend fun readBaiduPileList(
     summary: StationDetail,
-    snapshot: () -> NodeSnapshot?,
+    snapshot: suspend () -> NodeSnapshot?,
     clickAll: (Rect) -> Boolean,
     scrollDown: () -> Boolean,
     waitForUi: suspend (Long) -> Unit,

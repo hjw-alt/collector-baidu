@@ -7,6 +7,10 @@ import com.tigercode.evcollector.core.model.Rect
 import com.tigercode.evcollector.core.model.StationDetail
 import com.tigercode.evcollector.core.parser.BaiduChargingPileParser
 import com.tigercode.evcollector.core.parser.XmlSnapshotParser
+import com.tigercode.evcollector.recovery.BaiduUiBlockedException
+import com.tigercode.evcollector.recovery.RecoveryCause
+import com.tigercode.evcollector.recovery.runBaiduAiFallback
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -33,6 +37,47 @@ class BaiduPileListReaderTest {
             if (id !in missingPower) nodes += NodeSnapshot(text = "160KW", bounds = Rect(351, top + 55, 456, top + 100))
         }
         return NodeSnapshot(bounds = Rect(0, 0, 1080, 2400), children = nodes)
+    }
+
+    @Test fun popupDuringPileReadPropagatesInsteadOfAcceptingPartialDataOrSwiping() = runBlocking {
+        val blocked = BaiduUiBlockedException(RecoveryCause.POPUP, "update dialog")
+        var popup = false
+        var clicks = 0
+        var reads = 0
+        val error = runCatching {
+            readBaiduPileList(StationDetail(fastTotal = "3"), snapshot = {
+                yield() // Production snapshots can suspend while closing an overlay.
+                if (popup) throw blocked
+                page(3, listOf(1, 2))
+            }, clickAll = { clicks++; true }, scrollDown = { fail("Do not scroll through a popup"); false },
+                waitForUi = {}, onRead = { reads++; popup = true })
+        }.exceptionOrNull()
+        assertSame(blocked, error)
+        assertEquals(1, clicks)
+        assertEquals(1, reads)
+    }
+
+    @Test fun recoveredPileReadStillSelectsAllAndCollectsEveryPile() = runBlocking {
+        var popup = true
+        var current = filtered
+        var recoveries = 0
+        var clicks = 0
+        val result = runBaiduAiFallback(collect = {
+            readBaiduPileList(summary, snapshot = {
+                yield()
+                if (popup) throw BaiduUiBlockedException(RecoveryCause.POPUP, "update dialog")
+                current
+            }, clickAll = { clicks++; current = all; true },
+                scrollDown = { fail("All piles fit on one screen"); false }, waitForUi = {})
+        }, recover = { cause ->
+            assertEquals(RecoveryCause.POPUP, cause)
+            recoveries++
+            popup = false
+            true
+        })
+        assertEquals(1, recoveries)
+        assertEquals(1, clicks)
+        assertEquals(7, result!!.piles.size)
     }
 
     @Test fun realPhoneSwitchesFromFourFastPilesToAllSevenWithoutScrolling() = runBlocking {

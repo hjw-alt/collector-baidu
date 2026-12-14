@@ -4,20 +4,13 @@ import android.content.Context
 import com.tigercode.evcollector.AppPreferences
 import com.tigercode.evcollector.accessibility.ChargingAccessibilityService
 import com.tigercode.evcollector.privileged.ShizukuMapController
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** Only the current durable command may close or reopen its paired map. */
 internal object RemoteMapRestart {
-    private fun mapIsForeground(service: ChargingAccessibilityService): Boolean {
-        val root = service.rootInActiveWindow ?: return false
-        return try {
-            root.packageName?.toString() == ChargingAccessibilityService.AMAP_PACKAGE
-        } finally {
-            root.recycle()
-        }
-    }
-
     suspend fun prepare(context: Context, allowed: suspend () -> Boolean) {
         check(ChargingAccessibilityService.isConnected()) { "无障碍未连接，请在手机上开启采集助手" }
         check(allowed()) { "重新启动指令已被取消" }
@@ -30,9 +23,14 @@ internal object RemoteMapRestart {
         check(allowed()) { "重新启动指令已被取消" }
         val service = checkNotNull(ChargingAccessibilityService.current()) { "无障碍服务已断开" }
         AppPreferences.setRemoteStatus(context, "监控台重新启动：正在打开地图")
-        check(service.launchAmap()) { "地图重新打开失败，请检查手机屏幕及地图安装状态" }
+        // A cold start can outlast the regular launcher's 1.2s recents fallback.
+        // Shizuku requests the paired launcher once; wait asynchronously for its real window.
+        val opened = ShizukuMapController.launchMapForRemoteRestart(context) {
+            !AppPreferences.isScanning(context) && ChargingAccessibilityService.isConnected()
+        }
+        check(opened.success) { opened.message }
         check(withTimeoutOrNull(15_000L) {
-            while (!mapIsForeground(service)) {
+            while (!withContext(Dispatchers.IO) { service.hasAmapWindow() }) {
                 check(allowed()) { "重新启动指令已被取消" }
                 delay(250L)
             }

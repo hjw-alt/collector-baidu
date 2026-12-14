@@ -61,6 +61,10 @@ object ShizukuMapController {
     internal suspend fun launchMapAfterRest(context: Context, reopenIsActive: () -> Boolean): ControlResult =
         controlMapWhenAllowed(context, reopenIsActive, "轮休恢复已取消或屏幕已锁定，本次启动已取消", "启动") { it.launchMap() }
 
+    /** Remote restart launches its paired map without the recents cold-start fallback. */
+    internal suspend fun launchMapForRemoteRestart(context: Context, reopenIsActive: () -> Boolean): ControlResult =
+        controlMapWhenAllowed(context, reopenIsActive, "重新启动已取消，本次启动已取消", "启动") { it.launchMap() }
+
     private suspend fun controlMapWhenAllowed(
         context: Context,
         mayControl: () -> Boolean,

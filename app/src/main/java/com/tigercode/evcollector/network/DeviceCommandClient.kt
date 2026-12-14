@@ -48,30 +48,41 @@ object DeviceCommandClient {
             },
             readControl = { FleetControlClient.control(app, api, allowRegistration = true) },
             stop = { stopLocal(app) },
-            start = {
+            start = { restarting ->
                 check(ChargingAccessibilityService.isConnected()) { "无障碍未连接，请在手机上开启采集助手" }
-                AppPreferences.setLocalQueueMode(app, false)
-                AppPreferences.setNonformalMode(app, false)
-                AppPreferences.setMonitorMode(app, false)
-                AppPreferences.setMonitorListMode(app, false)
+                if (!restarting) {
+                    AppPreferences.setLocalQueueMode(app, false)
+                    AppPreferences.setNonformalMode(app, false)
+                    AppPreferences.setMonitorMode(app, false)
+                    AppPreferences.setMonitorListMode(app, false)
+                }
                 AppPreferences.setScanning(app, true)
                 CollectorKeepAliveService.start(app)
                 withTimeout(5_000L) {
                     while (!CollectorKeepAliveService.isCollectingServiceRunning()) delay(50L)
                 }
                 check(AppPreferences.isScanning(app)) { "采集服务未能启动，请查看手机端日志" }
-                ChargingAccessibilityService.current()?.launchAmap()
-                AppPreferences.setRemoteStatus(app, "监控台已启动设备调度")
-                AppPreferences.appendLog(app, "收到监控台开始指令，已启动设备调度")
+                if (!restarting) ChargingAccessibilityService.current()?.launchAmap()
+                if (restarting) {
+                    AppPreferences.setRemoteStatus(app, "监控台正在恢复原采集模式")
+                } else {
+                    AppPreferences.setRemoteStatus(app, "监控台已启动设备调度")
+                    AppPreferences.appendLog(app, "收到监控台开始指令，已启动设备调度")
+                }
             },
             acknowledge = { command, status, error ->
                 api.acknowledgeDeviceCommand(DeviceCommandAckRequest(command.commandId, status, error))
                 if (command.action == "STOP") AppPreferences.setRemoteStatus(app, "监控台已停止本设备采集")
+                if (status == "APPLIED" && command.action == "RESTART") {
+                    AppPreferences.setRemoteStatus(app, "监控台已重新启动地图并恢复采集")
+                    AppPreferences.appendLog(app, "监控台重新启动完成，已按原采集模式恢复采集")
+                }
                 if (status == "FAILED") {
-                    AppPreferences.setRemoteStatus(app, "远程启动失败", error)
-                    AppPreferences.appendLog(app, "远程启动失败：$error")
+                    AppPreferences.setRemoteStatus(app, "远程启动或重启失败", error)
+                    AppPreferences.appendLog(app, "远程启动或重启失败：$error")
                 }
             },
+            prepareRestart = { allowed -> RemoteMapRestart.prepare(app, allowed) },
         )
         var lastGlobalStop = -1L
         var lastHeartbeat = 0L

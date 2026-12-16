@@ -175,6 +175,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.tigercode.evcollector.network.DeviceCommandClient.pollNow()
         refreshUi()
     }
 
@@ -349,6 +350,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopCollector() {
+        startJob?.cancel()
+        syncJob?.cancel()
         AppPreferences.setLocalQueueMode(this, false)
         AppPreferences.setMonitorMode(this, false)
         AppPreferences.setScanning(this, false)
@@ -683,6 +686,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopRunning() {
+        startJob?.cancel()
+        syncJob?.cancel()
         engine.stop()
         AppPreferences.setMonitorMode(this, false)
         AppPreferences.setScanning(this, false)

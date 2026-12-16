@@ -167,6 +167,7 @@ object AppPreferences {
             .putBoolean(KEY_SCANNING, scanning)
         if (!scanning) editor.remove("baidu_rest_phase").remove("baidu_rest_deadline").remove("baidu_rest_boot")
         editor.commit()
+        com.tigercode.evcollector.network.DeviceCommandClient.pollNow()
     }
 
     fun baiduWorkRestState(context: Context): BaiduWorkRestState? = runCatching {
@@ -191,14 +192,25 @@ object AppPreferences {
         Gson().fromJson(value, RemoteTaskLease::class.java)
     }.getOrNull()
 
-    fun saveActiveRemoteLease(context: Context, lease: RemoteTaskLease) {
+    @Synchronized fun saveActiveRemoteLease(context: Context, lease: RemoteTaskLease) {
         check(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("baidu_active_remote_lease", Gson().toJson(lease)).commit()) { "无法保存当前任务租约" }
+            .remove("baidu_return_pending").putString("baidu_active_remote_lease", Gson().toJson(lease)).commit()) { "无法保存当前任务租约" }
     }
 
-    fun clearActiveRemoteLease(context: Context) {
+    @Synchronized fun markStoppedLease(context: Context, expected: RemoteTaskLease) {
+        if (activeRemoteLease(context) == expected) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("baidu_return_pending", true).commit()
+        }
+    }
+
+    @Synchronized fun stoppedLease(context: Context): RemoteTaskLease? =
+        if (context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("baidu_return_pending", false))
+            activeRemoteLease(context) else null
+
+    @Synchronized fun clearActiveRemoteLease(context: Context, expected: RemoteTaskLease? = null) {
+        if (expected != null && activeRemoteLease(context) != expected) return
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .remove("baidu_active_remote_lease").commit()
+            .remove("baidu_return_pending").remove("baidu_active_remote_lease").commit()
     }
 
     fun activationCode(context: Context): String =

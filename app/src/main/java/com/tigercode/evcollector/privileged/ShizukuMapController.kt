@@ -65,11 +65,20 @@ object ShizukuMapController {
     internal suspend fun launchMapForRemoteRestart(context: Context, reopenIsActive: () -> Boolean): ControlResult =
         controlMapWhenAllowed(context, reopenIsActive, "重新启动已取消，本次启动已取消", "启动") { it.launchMap() }
 
+    // Only wake the signed sibling. The target still requires its own server-issued START.
+    internal suspend fun wakePeerCollector(context: Context): ControlResult =
+        controlMapWhenAllowed(context, {
+            !AppPreferences.isScanning(context) && context.packageManager.checkSignatures(
+                context.packageName, PEER_COLLECTOR,
+            ) == PackageManager.SIGNATURE_MATCH
+        }, "采集已恢复或同机采集端签名不匹配", "唤醒", PEER_COLLECTOR) { it.wakePeerCollector() }
+
     private suspend fun controlMapWhenAllowed(
         context: Context,
         mayControl: () -> Boolean,
         rejectedMessage: String,
         operation: String,
+        expectedPackage: String = target.packageName,
         execute: (IMapControlService) -> Bundle,
     ): ControlResult = withContext(Dispatchers.Main.immediate) {
             if (!busy.compareAndSet(false, true)) return@withContext ControlResult(false, "正在${operation}地图，请稍候")
@@ -112,7 +121,7 @@ object ShizukuMapController {
                     check(mayControl()) { rejectedMessage }
                     execute(service)
                 }
-                check(reply.getString("package") == target.packageName) { "${operation}目标校验失败" }
+                check(reply.getString("package") == expectedPackage) { "${operation}目标校验失败" }
                 check(reply.getInt("executing_uid", -1) in listOf(0, 2000)) { "${operation}服务身份校验失败" }
                 check(reply.getInt("user_id", -1) == Process.myUid() / 100_000) { "地图所属用户校验失败" }
                 ControlResult(reply.getBoolean("success", false), reply.getString("message") ?: "未返回核验结果")

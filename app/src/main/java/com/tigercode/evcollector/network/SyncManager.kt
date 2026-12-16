@@ -27,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import retrofit2.HttpException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.io.EOFException
@@ -102,10 +103,16 @@ class SyncManager(
                         }
                     }
                 }
-                // Do not lose the returned lease if the two-hour deadline cancels this coroutine.
+                currentCoroutineContext().ensureActive()
+                // A claim can involve several database queues. Do not use the short poll timeout:
+                // losing the response after assignment also loses the token needed to return it.
                 val claim = withContext(NonCancellable) {
-                    controlApi.claimTask(ClaimTaskRequest(deviceCode, collectionMode)).also { response ->
-                        response.task?.let { task ->
+                    val response = withTimeoutOrNull(30_000L) {
+                        activeApi.claimTask(ClaimTaskRequest(deviceCode, collectionMode))
+                    } ?: error("领取任务超时，请检查调度服务")
+                    response.also { claimResult ->
+                        claimResult.task?.let { task ->
+                            claimedTask = task
                             AppPreferences.saveActiveRemoteLease(context,
                                 RemoteTaskLease(task.id, task.leaseToken, deviceCode, collectionMode))
                         }
@@ -118,7 +125,6 @@ class SyncManager(
                     throw FleetStoppedException()
                 }
                 val task = claim.task
-                claimedTask = task
                 if (task == null) {
                     uploadPendingResults(
                         api = activeApi,
@@ -372,9 +378,21 @@ class SyncManager(
                 }
                 SyncOutcome.Failed(friendlyNetworkError(error))
             } finally {
-                fleetWatchJob?.cancel()
-                // Cancellation leaves the lease journal for the rest controller (or next process).
-                if (currentCoroutineContext().isActive && !preserveLease) AppPreferences.clearActiveRemoteLease(context)
+                val cancelled = !currentCoroutineContext().isActive
+                withContext(NonCancellable) {
+                    fleetWatchJob?.cancelAndJoin()
+                    leaseRenewJob?.cancelAndJoin()
+                    // A scheduled rest keeps scanning enabled and owns its own release sequence.
+                    if (cancelled && !AppPreferences.isScanning(context)) {
+                        claimedTask?.let { task ->
+                            AppPreferences.markStoppedLease(context, RemoteTaskLease(task.id, task.leaseToken, deviceCode, collectionMode))
+                            TaskLeaseReleaseClient.releasePending(context, "COLLECTOR_STOPPED", "停止采集，归还未完成任务")
+                        }
+                    } else if (!cancelled && !preserveLease) {
+                        claimedTask?.let { AppPreferences.clearActiveRemoteLease(context,
+                            RemoteTaskLease(it.id, it.leaseToken, deviceCode, collectionMode)) }
+                    }
+                }
             }
         }
     }

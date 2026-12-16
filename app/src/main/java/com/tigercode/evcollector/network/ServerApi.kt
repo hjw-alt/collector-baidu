@@ -150,6 +150,8 @@ data class DeviceCommandDto(
     @SerializedName("stopGeneration") val stopGeneration: Long,
     @SerializedName("releaseComplete") val releaseComplete: Boolean = false,
     @SerializedName("automatic") val automatic: Boolean = false,
+    @SerializedName("switching") val switching: Boolean = false,
+    @SerializedName("switchExpired") val switchExpired: Boolean = false,
 )
 
 data class DeviceCommandAckRequest(

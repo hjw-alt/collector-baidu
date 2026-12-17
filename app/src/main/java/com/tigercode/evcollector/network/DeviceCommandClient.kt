@@ -71,8 +71,8 @@ object DeviceCommandClient {
                 if (restarting) {
                     AppPreferences.setRemoteStatus(app, "监控台正在恢复原采集模式")
                 } else {
-                    AppPreferences.setRemoteStatus(app, "监控台已启动设备调度")
-                    AppPreferences.appendLog(app, "收到监控台开始指令，已启动设备调度")
+                    AppPreferences.setRemoteStatus(app, "已启动设备调度")
+                    AppPreferences.appendLog(app, "收到开始指令，已启动设备调度")
                 }
             },
             acknowledge = { command, status, error ->
@@ -85,7 +85,7 @@ object DeviceCommandClient {
                     return@DeviceCommandProcessor
                 }
                 if (command.action == "STOP") AppPreferences.setRemoteStatus(app,
-                    if (command.switching) "原端停采完成，等待同机另一端接手" else "监控台已停止本设备采集")
+                    if (command.switching) "原端停采完成，等待同机另一端接手" else "本设备采集已停止")
                 if (status == "APPLIED" && command.action == "RESTART") {
                     AppPreferences.setRemoteStatus(app, "监控台已重新启动地图并恢复采集")
                     AppPreferences.appendLog(app, "监控台重新启动完成，已按原采集模式恢复采集")

@@ -170,11 +170,21 @@ data class FleetControlDto(
     @SerializedName("fleetStopRequired") val fleetStopRequired: Boolean = false,
     @SerializedName("deviceCommand") val deviceCommand: DeviceCommandDto? = null,
     @SerializedName("captureId") val captureId: String? = null,
+    @SerializedName("manualCommands") val manualCommands: Boolean = false,
 )
 
 data class DeviceConfigResponse(
     @SerializedName("fleetControl") val fleetControl: FleetControlDto? = null,
 )
+
+data class ManualCollectionRequest(
+    val action: String,
+    val stopGeneration: Long? = null,
+    val observedCommandId: Long? = null,
+    val requestId: String = java.util.UUID.randomUUID().toString(),
+)
+
+data class ManualCollectionResponse(val command: DeviceCommandDto)
 
 data class FleetGenerationRequest(
     @SerializedName("stopGeneration") val stopGeneration: Long,
@@ -231,6 +241,9 @@ interface ServerApi {
 
     @GET("api/v1/devices/me/config")
     suspend fun deviceConfig(): DeviceConfigResponse
+
+    @POST("api/v1/devices/me/command")
+    suspend fun manualCommand(@Body body: ManualCollectionRequest): ManualCollectionResponse
 
     @POST("api/v1/devices/me/resume")
     suspend fun resumeDevice(@Body body: FleetGenerationRequest): DeviceConfigResponse

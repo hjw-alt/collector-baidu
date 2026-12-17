@@ -5,6 +5,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeviceCommandProcessorTest {
+    @Test fun phoneStartUsesObservedStopAndOnlyQueuesStandardCollectionOnUpdatedServers() {
+        val old = Device().control
+        assertNull(old.manualStart(true))
+        val stopped = old.copy(manualCommands = true, stopRequired = true,
+            deviceCommand = old.deviceCommand!!.copy(action = "STOP", status = "APPLIED"))
+        assertNull(stopped.manualStart(false))
+        val start = stopped.manualStart(true)!!
+        assertEquals("START", start.action)
+        assertEquals(2L, start.stopGeneration)
+        assertEquals(11L, start.observedCommandId)
+        val afterFleetStop = stopped.copy(deviceCommand = null, fleetStopRequired = true).manualStart(true)!!
+        assertNull(afterFleetStop.observedCommandId)
+        assertNotEquals(start.requestId, afterFleetStop.requestId)
+    }
+
     private class Device(val mode: String = "DEVICE_DISPATCH") {
         val command = DeviceCommandDto(11, "START", mode, "QUEUED", 2, true)
         var control = FleetControlDto(supported = true, stopGeneration = 2, releaseComplete = true, deviceCommand = command)

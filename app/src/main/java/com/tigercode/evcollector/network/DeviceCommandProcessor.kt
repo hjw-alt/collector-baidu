@@ -16,6 +16,11 @@ internal fun FleetControlDto.needsLocalStop(active: Boolean, firstSeen: Boolean)
     return firstSeen && (fleetStopRequired || !releaseComplete || stop?.status != "APPLIED")
 }
 
+// Keep non-dispatch operations and pre-upgrade servers on the original local start path.
+internal fun FleetControlDto.manualStart(standardCollection: Boolean): ManualCollectionRequest? =
+    if (standardCollection && manualCommands) ManualCollectionRequest("START", stopGeneration, deviceCommand?.commandId)
+    else null
+
 /** Commands are receipts, not a persistent instruction to auto-restart after a later stop. */
 internal class DeviceCommandProcessor(
     private val mode: String,

@@ -40,6 +40,7 @@ import com.tigercode.evcollector.network.SyncManager
 import com.tigercode.evcollector.network.SyncOutcome
 import com.tigercode.evcollector.recovery.DeepSeekKeyStore
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -136,19 +137,19 @@ class MainActivity : AppCompatActivity() {
             binding.shizukuStopMapButton,
         ) { AppPreferences.isScanning(this) || engine.isRunning() || fleetStartInProgress }
         binding.startNonformalCollectButton.setOnClickListener { startWithFleetPermission { startNonformalCollect() } }
-        binding.startCollectButton.setOnClickListener { startWithFleetPermission { startCollector() } }
-        binding.stopCollectButton.setOnClickListener { stopCollector() }
+        binding.startCollectButton.setOnClickListener { startWithFleetPermission(standardCollection = true) { startCollector() } }
+        binding.stopCollectButton.setOnClickListener { stopCollector(); reportManualStop() }
         binding.stopAllDevicesButton.setOnClickListener { stopAllDevices() }
         binding.syncNowButton.setOnClickListener { startWithFleetPermission { syncNow() } }
         binding.importHenanPoiButton.setOnClickListener { importHenanPois() }
-        binding.startHenanCollectButton.setOnClickListener { startWithFleetPermission { startHenanCollect() } }
+        binding.startHenanCollectButton.setOnClickListener { startWithFleetPermission(standardCollection = true) { startHenanCollect() } }
         binding.startMonitorCollectButton.setOnClickListener { startWithFleetPermission { startMonitorCollect() } }
         binding.startMonitorListButton.setOnClickListener { startWithFleetPermission { startMonitorListCollect() } }
         binding.startMonitorCollectButton.visibility = android.view.View.GONE
         binding.startMonitorListButton.visibility = android.view.View.GONE
         binding.resetHenanTasksButton.setOnClickListener { confirmResetHenanTasks() }
         binding.localScanButton.setOnClickListener { startWithFleetPermission { startLocalScan() } }
-        binding.stopRunButton.setOnClickListener { stopRunning() }
+        binding.stopRunButton.setOnClickListener { stopRunning(); reportManualStop() }
         binding.clearLogButton.setOnClickListener { clearLogs() }
         binding.exportResultsButton.setOnClickListener { exportResults() }
 
@@ -275,7 +276,14 @@ class MainActivity : AppCompatActivity() {
 
     private var fleetStartInProgress = false
 
-    private fun startWithFleetPermission(action: suspend () -> Unit) {
+    private var manualStopJob: Job? = null
+
+    private fun reportManualStop() {
+        if (manualStopJob?.isActive == true) return
+        manualStopJob = lifecycleScope.launch { FleetControlClient.reportManualStop(applicationContext) }
+    }
+
+    private fun startWithFleetPermission(standardCollection: Boolean = false, action: suspend () -> Unit) {
         if (ShizukuMapController.isBusy) {
             Toast.makeText(this, "正在关闭地图，请稍候再操作", Toast.LENGTH_SHORT).show()
             return
@@ -289,8 +297,9 @@ class MainActivity : AppCompatActivity() {
         fleetStartInProgress = true
         startJob = lifecycleScope.launch {
             try {
-                FleetControlClient.resumeManually(this@MainActivity)
-                action()
+                manualStopJob?.join()
+                if (standardCollection) requestNotificationPermissionIfNeeded()
+                if (FleetControlClient.resumeManually(this@MainActivity, standardCollection) && isActive) action()
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
